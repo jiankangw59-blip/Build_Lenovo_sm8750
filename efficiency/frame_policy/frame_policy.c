@@ -174,6 +174,9 @@ static struct task_struct *target;
 static struct mm_struct *target_mm;
 static struct task_struct *gamehub_workload;
 static struct mm_struct *gamehub_workload_mm;
+/* Written and displayed under config_lock, even when daily Scene survives. */
+static const char *gamehub_state = "inactive";
+static int gamehub_probe_error;
 static struct file *probe_file;
 static struct uprobe_consumer consumer;
 static struct fp_call calls[FP_CALLS];
@@ -836,9 +839,10 @@ static bool gamehub_uid(struct task_struct *task, u32 uid)
 	return uid && uid_eq(task_uid(task), make_kuid(&init_user_ns, uid));
 }
 
-static void find_gamehub_pair(u32 uid, struct fp_gamehub_pair *pair)
+static const char *find_gamehub_pair(u32 uid, struct fp_gamehub_pair *pair)
 {
-	struct task_struct **children, *renderer, *child, *workload = NULL;
+	struct task_struct **children, *renderer, *thread, *child, *parent, *workload = NULL;
+	const char *state = "workload_not_found";
 	char argv[384];
 	unsigned int count = 0, i;
 	bool full = false, ambiguous = false, related;
@@ -846,26 +850,43 @@ static void find_gamehub_pair(u32 uid, struct fp_gamehub_pair *pair)
 	int length;
 
 	renderer = find_game(FP_GAMEHUB_RENDERER);
-	if (IS_ERR_OR_NULL(renderer))
-		return;
-	if (!gamehub_uid(renderer, uid))
+	if (IS_ERR(renderer))
+		return "renderer_lookup_failed";
+	if (!renderer)
+		return "renderer_not_found";
+	if (!gamehub_uid(renderer, uid)) {
+		state = "renderer_uid_mismatch";
 		goto release_renderer;
-	children = kcalloc(MAX_GAMEHUB_CHILDREN, sizeof(*children), GFP_KERNEL);
-	if (!children)
-		goto release_renderer;
-	read_lock(&tasklist_lock);
-	list_for_each_entry(child, &renderer->children, sibling) {
-		if (!gamehub_uid(child, uid) ||
-		    (READ_ONCE(child->flags) & (PF_KTHREAD | PF_EXITING)))
-			continue;
-		if (count == MAX_GAMEHUB_CHILDREN) {
-			full = true;
-			break;
-		}
-		get_task_struct(child);
-		children[count++] = child;
 	}
+	children = kcalloc(MAX_GAMEHUB_CHILDREN, sizeof(*children), GFP_KERNEL);
+	if (!children) {
+		state = "allocation_failed";
+		goto release_renderer;
+	}
+	/* A process launched by a renderer worker has its raw real_parent set
+	 * to that worker, while Android's PPid reports the renderer's TGID.
+	 */
+	read_lock(&tasklist_lock);
+	rcu_read_lock();
+	for_each_thread(renderer, thread) {
+		list_for_each_entry(child, &thread->children, sibling) {
+			if (child != child->group_leader || !gamehub_uid(child, uid) ||
+			    (READ_ONCE(child->flags) & (PF_KTHREAD | PF_EXITING)))
+				continue;
+			if (count == MAX_GAMEHUB_CHILDREN) {
+				full = true;
+				break;
+			}
+			get_task_struct(child);
+			children[count++] = child;
+		}
+		if (full)
+			break;
+	}
+	rcu_read_unlock();
 	read_unlock(&tasklist_lock);
+	if (full)
+		state = "candidate_limit";
 	if (!full)
 		for (i = 0; i < count; i++) {
 			child = children[i];
@@ -878,11 +899,16 @@ static void find_gamehub_pair(u32 uid, struct fp_gamehub_pair *pair)
 			}
 			workload = child;
 		}
-	if (workload && !ambiguous) {
+	if (ambiguous) {
+		state = "workload_ambiguous";
+	} else if (workload) {
 		rcu_read_lock();
-		related = rcu_access_pointer(workload->real_parent) == renderer;
+		parent = rcu_dereference(workload->real_parent);
+		related = parent && same_thread_group(parent, renderer);
 		rcu_read_unlock();
-		if (related && !(READ_ONCE(renderer->flags) & PF_EXITING) &&
+		state = "lineage_stale";
+		if (related && gamehub_uid(workload, uid) && gamehub_uid(renderer, uid) &&
+		    !(READ_ONCE(renderer->flags) & PF_EXITING) &&
 		    !(READ_ONCE(workload->flags) & PF_EXITING)) {
 			get_task_struct(workload);
 			pair->renderer = renderer;
@@ -893,9 +919,10 @@ static void find_gamehub_pair(u32 uid, struct fp_gamehub_pair *pair)
 		put_task_struct(children[--count]);
 	kfree(children);
 	if (pair->renderer)
-		return;
+		return "matched";
 release_renderer:
 	put_task_struct(renderer);
+	return state;
 }
 
 static bool probe_filter(struct uprobe_consumer *self, enum uprobe_filter_ctx context,
@@ -1412,9 +1439,17 @@ static void apply_control(struct work_struct *work)
 	     (!(READ_ONCE(gamehub_workload->flags) & PF_EXITING) &&
 	      READ_ONCE(gamehub_workload->mm) == gamehub_workload_mm)))
 		goto out;
+	gamehub_state = "inactive";
+	gamehub_probe_error = 0;
 	if (next.valid && !strcmp(next.package, FP_GAMEHUB)) {
-		if (configured && !next.off && next.native_uid && gamehub_listed())
-			find_gamehub_pair(next.native_uid, &pair);
+		if (configured && !next.off) {
+			if (!gamehub_listed())
+				gamehub_state = "not_listed";
+			else if (!next.native_uid)
+				gamehub_state = "owner_unavailable";
+			else
+				gamehub_state = find_gamehub_pair(next.native_uid, &pair);
+		}
 		next.game = pair.renderer != NULL;
 		/* Ignore auxiliary events when the launcher has no game child. */
 		if (!next.game && !target && scene_active && applied_generation == epoch)
@@ -1482,9 +1517,13 @@ static void apply_control(struct work_struct *work)
 		if (pair.renderer) {
 			last_error = start_game_pair(&pair);
 			if (last_error) {
+				gamehub_state = "probe_start_failed";
+				gamehub_probe_error = last_error;
 				source_game = false;
 				aux_applied = false;
 				last_error = 0; /* A container probe failure falls back to Scene. */
+			} else {
+				gamehub_state = "active";
 			}
 		} else {
 			last_error = start_game();
@@ -3166,8 +3205,9 @@ static int format_policy_status(char *status, size_t capacity, const struct sab_
 		"abi=%u\nconfigured=%u\nobserve=%u\nowner=%s\nforeground=%s\n"
 		"features=cpu,scene_pmu,game_frames,gpu,gpu_file_credentials,game_relations,fps_per_game,"
 		"scene_table,scene_activity,scene_aux,fas_common_p,fas_tuning,fas_task_util,fas_util_limit_v1,"
-		"scene_feedback_safe_v1,gamehub_dual_mm_v1\n"
+		"scene_feedback_safe_v1,gamehub_dual_mm_v1,gamehub_thread_group_v2\n"
 		"game_pid=%d\ngamehub_workload_pid=%d\nprobe=%u\ngeneration=%llu\napplied_generation=%llu\n"
+		"gamehub_state=%s\ngamehub_probe_error=%d\n"
 		"frames=%llu\nselected_frames=%llu\nframe_errors=%llu\nlevel=%u\n"
 		"qualified_fps=%u\n"
 		"fas_steps=%llu\nfas_late_steps=%llu\nfas_overflows=%llu\n"
@@ -3204,7 +3244,7 @@ static int format_policy_status(char *status, size_t capacity, const struct sab_
 		FP_ABI, configured, observe_only(), game_active ? "frame" : scene_active ? "scene" : "idle",
 		foreground, target ? task_pid_nr(target) : 0,
 		gamehub_workload ? task_pid_nr(gamehub_workload) : 0, registered, epoch,
-		applied_generation, frames, used, errors, level, fps,
+		applied_generation, gamehub_state, gamehub_probe_error, frames, used, errors, level, fps,
 		fas_steps, fas_late_steps, overflows, fas_effective_mfps, fas_last_adjustment,
 		fas_tuning.mode, fas_tuning.margin_base_mfps, fas_feedback.util_offset_mfps,
 		fas_util_limit_mfps,
