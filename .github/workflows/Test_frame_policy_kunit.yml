@@ -9,6 +9,12 @@ on:
       - '!efficiency/frame_policy/ksu/**'
       - '!efficiency/frame_policy/framectl.c'
   workflow_dispatch:
+    inputs:
+      target:
+        description: "Kernel source used for the isolated ARM64 QEMU tests"
+        type: choice
+        options: [ace6, opd2413]
+        default: ace6
 
 permissions:
   contents: read
@@ -17,6 +23,8 @@ jobs:
   kunit:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      FRAME_POLICY_TARGET: ${{ inputs.target || 'ace6' }}
     steps:
       - uses: actions/checkout@v5
       - name: Record the source identity inside the evidence artifact
@@ -26,13 +34,19 @@ jobs:
           source = os.environ['GITHUB_SHA']
           if not re.fullmatch(r'[0-9a-f]{40}', source):
               raise SystemExit('Missing exact KUnit workflow source')
+          target = os.environ['FRAME_POLICY_TARGET']
+          kernel_sources = {
+              'ace6': {'kernel_source': '65b954a773b183a9999b06bb1b2f921f12eaaf11'},
+              'opd2413': {'kernel_source_archive': '2025-06.tar.gz',
+                          'kernel_source_archive_sha256': 'ac27c6a2a4aaf368e2f2a754d121256548ed4f17ca8ae44a0a0f5c60e19c776f'},
+          }
           report = pathlib.Path(os.environ['RUNNER_TEMP']) / 'frame-kunit-report'
           report.mkdir(exist_ok=False)
           (report / 'workflow-commit.txt').write_text(source + '\n')
           (report / 'kunit-provenance.json').write_text(json.dumps({
               'source': source, 'repository': os.environ['GITHUB_REPOSITORY'],
               'workflow_run_id': os.environ['GITHUB_RUN_ID'],
-              'kernel_source': '65b954a773b183a9999b06bb1b2f921f12eaaf11',
+              'target': target, **kernel_sources[target],
               'production_image': False, 'device_testing': False,
           }, indent=2) + '\n')
           PY
@@ -43,10 +57,24 @@ jobs:
           sudo apt-get install -qq --no-install-recommends bc bison clang flex libelf-dev lld llvm qemu-system-arm
           kernel="$RUNNER_TEMP/frame-kunit-kernel"
           mkdir -p "$kernel"
-          curl --fail --location --retry 3 --silent --show-error \
-            https://codeload.github.com/OnePlusOSS/android_kernel_common_oneplus_sm8750/tar.gz/65b954a773b183a9999b06bb1b2f921f12eaaf11 \
-            | tar xz -C "$kernel" --strip-components=1
-          python3 efficiency/frame_policy/install_builtin.py --kernel "$kernel" --for-kunit
+          case "$FRAME_POLICY_TARGET" in
+            ace6)
+              curl --fail --location --retry 3 --silent --show-error \
+                https://codeload.github.com/OnePlusOSS/android_kernel_common_oneplus_sm8750/tar.gz/65b954a773b183a9999b06bb1b2f921f12eaaf11 \
+                | tar xz -C "$kernel" --strip-components=1
+              ;;
+            opd2413)
+              archive="$RUNNER_TEMP/opd2413-common.tar.gz"
+              curl --fail --location --retry 3 --silent --show-error \
+                https://github.com/showdo/Build_Lenovo_sm8750/releases/download/common/2025-06.tar.gz \
+                -o "$archive"
+              printf '%s  %s\n' 'ac27c6a2a4aaf368e2f2a754d121256548ed4f17ca8ae44a0a0f5c60e19c776f' "$archive" \
+                | sha256sum --check
+              tar xzf "$archive" -C "$kernel"
+              ;;
+            *) exit 1 ;;
+          esac
+          python3 efficiency/frame_policy/install_builtin.py --kernel "$kernel" --device "$FRAME_POLICY_TARGET" --for-kunit
       - name: Check scheduler context and concurrent fence cleanup under lockdep and KASAN
         run: |
           python3 efficiency/frame_policy/run_kunit.py \

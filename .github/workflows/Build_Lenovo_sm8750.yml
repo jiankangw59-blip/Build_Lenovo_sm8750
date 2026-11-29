@@ -40,6 +40,11 @@ on:
         default: false
         type: boolean
 
+      enable_frame_policy:
+        description: "Build the opt-in OPD2413 6.6.89 Frame Policy and Scene backend"
+        type: boolean
+        default: false
+
       custom_kernel_suffix:
         description: "✏️ 自定义内核名称 (留空默认官核名称)"
         required: false
@@ -159,6 +164,11 @@ jobs:
           fetch-depth: 0
       - name: ⚙️ Set Kernel version config(设置对应内核版本配置文件)
         run: |
+          if [ '${{ inputs.enable_frame_policy }}' = true ] &&
+             [ "$KERNEL_VERSION:$EFFICIENCY_PROFILE" != 6.6.89:crystal-lz4kds-le9uo-idle ]; then
+            echo "::error::OPD2413 Frame Policy requires 6.6.89 and the profile that provides thread affinity events"
+            exit 1
+          fi
           if [ "$EFFICIENCY_PROFILE" != off ]; then
             if [ "$KERNEL_VERSION:$ZRAM_PATCH:$ENABLE_REKERNEL" != 6.6.89:LZ4KD:true ] ||
                [ '${{ inputs.enable_fuse_bpf_revalidate }}' != true ]; then
@@ -908,6 +918,17 @@ jobs:
           "$compiler" -std=gnu11 -O2 -Wall -Wextra -Werror -Iefficiency/xcy-reclaim \
             efficiency/runtime/bind_traffic.c -o kernel_workspace/bind_traffic
 
+      - name: Attach OPD2413 event-driven Frame Policy and Scene frequency backend
+        if: ${{ inputs.enable_frame_policy }}
+        run: |
+          set -euo pipefail
+          for test in test_control test_fas_control; do
+            cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=undefined \
+              "efficiency/frame_policy/$test.c" -o "$RUNNER_TEMP/$test"
+            "$RUNNER_TEMP/$test"
+          done
+          python3 efficiency/frame_policy/install_builtin.py --kernel kernel_workspace/common --device opd2413
+
       - name: 📥 Start build timer (构建计时开始)
         run: 
           echo "BUILD_START=$(date +%s)" >> $GITHUB_ENV
@@ -995,6 +1016,10 @@ jobs:
             fi
           fi
 
+          if [ '${{ inputs.enable_frame_policy }}' = 'true' ]; then
+            grep -qx 'CONFIG_FRAME_POLICY=y' out/.config
+          fi
+
           if [ "$EFFICIENCY_PROFILE" != off ]; then
             mkdir -p ../preflash/efficiency
             cp out/.config ../preflash/efficiency/resolved.config
@@ -1045,6 +1070,13 @@ jobs:
           fi
 
           make -j$(nproc --all) LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC="$(pwd)/cc-wrapper" LD="$(pwd)/ld-wrapper" HOSTLD=ld.lld O=out KCFLAGS+=-O2 KCFLAGS+=-Wno-error Image 2>&1 | tee build.log
+
+          if [ '${{ inputs.enable_frame_policy }}' = 'true' ]; then
+            mkdir -p ../preflash/efficiency
+            grep -E '[[:space:]]__initcall__.*_frame_policy_init6$' out/System.map \
+              | tee ../preflash/efficiency/frame-policy-initcall.txt
+            test "$(wc -l < ../preflash/efficiency/frame-policy-initcall.txt)" -eq 1
+          fi
 
           if [ "$EFFICIENCY_PROFILE" != off ]; then
             report=../preflash/efficiency
