@@ -1194,7 +1194,8 @@ static void scene_feedback_changed(u64 epoch)
 	/* Called under the input backend lock, potentially input_dev.event_lock.
 	 * Only irq_work crosses into policy workqueue pool locks.
 	 */
-	if (epoch == READ_ONCE(scene_activity_epoch) && READ_ONCE(scene_active))
+	if (epoch == READ_ONCE(scene_activity_epoch) && READ_ONCE(scene_active) &&
+	    READ_ONCE(scene_feedback_sampling))
 		irq_work_queue(&scene_irq_work);
 }
 
@@ -1212,7 +1213,7 @@ static void reconcile_scene_activity(void)
 	struct fp_scene_event_config events = {};
 	const struct fp_scene_aux_options *options = fp_scene_aux_options();
 	unsigned long flags;
-	bool current_source, boundary_pending;
+	bool current_source, boundary_pending, collect_feedback;
 
 	spin_lock_irqsave(&frame_lock, flags);
 	context.epoch = scene_activity_epoch;
@@ -1236,15 +1237,18 @@ static void reconcile_scene_activity(void)
 		!strcmp(foreground, "com.oplus.launcher");
 	active = fp_scene_select(scene_table, foreground, source_game, display_off, false);
 	inactive = fp_scene_select(scene_table, foreground, source_game, display_off, true);
+	collect_feedback = active && active_scene_feedback_configured();
 	context.enabled = configured && current_source && scene_table &&
 		(fp_scene_activity_needed(active, inactive, configuration.flags, configuration.cpu_count) ||
 		 fp_scene_aux_activity_needed(foreground, source_game, display_off,
 			(configuration.flags & FP_CPU) && !observe_only() && (active || inactive)) ||
-		 active_scene_feedback_configured());
+		 collect_feedback);
 	scene_activity_backend_configure(&context,
 		configuration.cpu_count ? configuration.cpus[0].cpu : 0);
-	if (context.enabled && !context.game && !context.screen_off && native_scene_feedback() &&
-	    (configuration.flags & FP_CPU) && !observe_only() && options) {
+	/* Keep physical gesture tracking across an inactive/active handoff.
+	 * The inactive branch owns neither native PMUs nor a dynamic cap.
+	 */
+	if (context.enabled && !context.game && !context.screen_off && collect_feedback && options) {
 		events.gesture_duration_ms = options->gesture_duration_ms;
 		scene_activity_backend_set_feedback(context.epoch, &events, scene_feedback_changed);
 	} else {

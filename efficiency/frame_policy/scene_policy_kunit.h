@@ -1035,6 +1035,8 @@ static void frame_test_scene_native_additive_and_physical_gesture(struct kunit *
 	KUNIT_EXPECT_TRUE(test, scene_inactive);
 	KUNIT_EXPECT_EQ(test, scene_activity_epoch, epoch);
 	KUNIT_EXPECT_PTR_EQ(test, pmus, NULL);
+	KUNIT_EXPECT_FALSE(test, scene_feedback_sampling);
+	KUNIT_EXPECT_EQ(test, scene_capped_policies, 0U);
 	KUNIT_EXPECT_EQ(test, scene_feedback_at, 0);
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&scene_feedback_deadline));
 	KUNIT_EXPECT_FALSE(test, hrtimer_active(&scene_cap_timer));
