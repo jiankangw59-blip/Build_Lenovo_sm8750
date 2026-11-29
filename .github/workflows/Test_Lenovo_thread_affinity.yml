@@ -23,6 +23,9 @@ jobs:
           cc -std=c11 -Wall -Wextra -Werror -fsanitize=undefined \
             efficiency/thread_affinity/test_native_payload.c -o "$RUNNER_TEMP/native-payload-test"
           "$RUNNER_TEMP/native-payload-test"
+          cc -std=c11 -Wall -Wextra -Werror -fsanitize=undefined \
+            efficiency/thread_affinity/test_native_rank_policy.c -o "$RUNNER_TEMP/native-rank-test"
+          "$RUNNER_TEMP/native-rank-test"
       - name: Compile driver, scheduler helper, and cpuset notifier on OPD2413
         run: |
           set -euo pipefail

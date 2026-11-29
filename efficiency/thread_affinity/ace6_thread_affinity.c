@@ -416,9 +416,7 @@ static void apply_task(struct task_struct *task, struct task_struct *parent, con
 		 * a verified synthetic key. */
 		if (!native_rule_key(process))
 			match = select_rule(policy, process, thread_name);
-		if ((!strcmp(process, "linker64") || !strcmp(process, "wineserver") ||
-		     !strcmp(process, "wine") || !strcmp(process, "wine64") ||
-		     !strcmp(process, "wine-preloader") || !strcmp(process, "wine64-preloader")) &&
+		if (af_loader_name(process, strlen(process)) &&
 		    native_payload_name(task, native_name))
 			native = select_native_rule(policy, native_name, thread_name);
 		rule = match.rule;

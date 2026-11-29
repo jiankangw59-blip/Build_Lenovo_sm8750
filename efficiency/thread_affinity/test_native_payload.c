@@ -8,6 +8,9 @@
 #define WINE64 "/data/user/0/" OWNER "/files/usr/bin/wine64\0"
 #define PRELOAD "/data/user/0/" OWNER "/files/usr/bin/wine64-preloader\0"
 #define LINKER "/system/bin/linker64\0"
+#define APEX_LINKER "/apex/com.android.runtime/bin/linker64\0"
+#define WRAPPER "/data/user/0/" OWNER "/files/usr/bin/box64\0"
+#define BB_PROBE "/data/user/0/" OWNER "/files/usr/bin/bb-probe\0"
 #define CASE(a, out) { a, sizeof(a) - 1, out }
 
 int main(void)
@@ -53,9 +56,24 @@ int main(void)
 		CASE("linker64\0GTA5.exe\0", NULL),
 		CASE(LINKER "/system/bin/pulseaudio\0", NULL),
 		CASE(LINKER "/system/bin/sh\0/storage/GTA5.exe\0", NULL),
-		CASE(LINKER "/data/user/0/" OWNER "/files/wine\0GTA5.exe\0", NULL),
-		CASE(WINE "--debugmsg\0-all\0GTA5.exe\0", NULL),
-		CASE(WINE "--\0GTA5.exe\0", NULL),
+		CASE(LINKER "/data/user/0/" OWNER "/files/wine\0GTA5.exe\0", "native:gta5.exe"),
+		CASE(APEX_LINKER WINE "--debugmsg\0-all\0GTA5.exe\0", "native:gta5.exe"),
+		CASE(APEX_LINKER "/data/user/0/" OWNER "/files/usr/bin/jwm\0", "native:jwm"),
+		CASE(LINKER WRAPPER "wine64\0D:\\Games\\Test Game.exe\0", "native:test game.exe"),
+		CASE(PRELOAD "wine64\0GTA5.exe\0", "native:gta5.exe"),
+		CASE(BB_PROBE "/data/user/0/" OWNER "/files/usr/bin/boot-linked.bin\0", "native:boot-linked.bin"),
+		CASE(WINE "--debugmsg\0-all\0GTA5.exe\0", "native:gta5.exe"),
+		CASE(WINE "--\0GTA5.exe\0", "native:gta5.exe"),
+		CASE(WINE "--dll=foo\0--debugmsg=+all\0GTA5.exe\0", "native:gta5.exe"),
+		CASE(WINE "--bogus\0GTA5.exe\0", NULL),
+		CASE(WINE "--debugmsg\0--\0GTA5.exe\0", NULL),
+		CASE(LINKER "wine\0GTA5.exe\0", NULL),
+		CASE(APEX_LINKER "/data/user/0/com.foreign/files/wine\0GTA5.exe\0", NULL),
+		CASE(WRAPPER "/data/user/0/com.foreign/files/wine\0GTA5.exe\0", NULL),
+		CASE(WRAPPER "wine64\0Launcher.exe\0GTA5.exe\0", "native:launcher.exe"),
+		CASE(WRAPPER "unknown\0GTA5.exe\0", NULL),
+		CASE(WRAPPER "box64\0box64\0box64\0box64\0box64\0box64\0box64\0wine64\0GTA5.exe\0", NULL),
+		CASE("/SYSTEM/bin/linker64\0/storage/GTA5.exe\0", NULL),
 		CASE(WINE "GTA5.exe", NULL),
 		CASE(WINE "\0GTA5.exe\0", NULL),
 		CASE(WINE, NULL),

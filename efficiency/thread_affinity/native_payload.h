@@ -226,17 +226,91 @@ static inline bool af_native_exe_alias(const char *leaf, size_t length, char *ou
 		af_native_alias(leaf, length, out, capacity);
 }
 
-/* args is a bounded NUL-delimited argv prefix. UID/package ownership is
- * verified by the caller; this helper only interprets recognized launch
- * shapes. In a bounded snapshot later arguments may be truncated: only
- * fully terminated identity-bearing argv[0] and argv[1] are considered.
+enum af_loader {
+	AF_LOAD_NONE, AF_LOAD_LINKER, AF_LOAD_WINE, AF_LOAD_PRELOAD,
+	AF_LOAD_WRAPPER, AF_LOAD_SERVER,
+};
+
+static inline enum af_loader af_loader_name(const char *s, size_t len)
+{
+	if (af_native_eq(s, len, "linker64") || af_native_eq(s, len, "bb-probe"))
+		return AF_LOAD_LINKER;
+	if (af_native_eq(s, len, "wine") || af_native_eq(s, len, "wine64"))
+		return AF_LOAD_WINE;
+	if (af_native_eq(s, len, "wine-preloader") ||
+	    af_native_eq(s, len, "wine64-preloader"))
+		return AF_LOAD_PRELOAD;
+	if (af_native_eq(s, len, "box64") || af_native_eq(s, len, "box86") ||
+	    af_native_eq(s, len, "FEXInterpreter"))
+		return AF_LOAD_WRAPPER;
+	if (af_native_eq(s, len, "wineserver"))
+		return AF_LOAD_SERVER;
+	return AF_LOAD_NONE;
+}
+
+struct af_argv {
+	const char *next;
+	size_t left;
+};
+
+static inline bool af_arg_eq(const char *s, size_t len, const char *literal)
+{
+	return len == strlen(literal) && !memcmp(s, literal, len);
+}
+
+static inline const char *af_arg_pop(struct af_argv *argv, size_t *len)
+{
+	const char *s = argv->next;
+	const char *end = memchr(s, 0, argv->left);
+
+	if (!end || end == s)
+		return NULL;
+	*len = end - s;
+	argv->next = end + 1;
+	argv->left -= *len + 1;
+	return s;
+}
+
+/* Match only known option arities from AppOpt, never scan for an EXE. */
+static inline const char *af_loader_arg(struct af_argv *argv,
+				       enum af_loader loader, size_t *len)
+{
+	const char *s;
+	unsigned int i;
+
+	for (i = 0; i < 16; i++) {
+		s = af_arg_pop(argv, len);
+		if (!s || s[0] != '-')
+			return s;
+		if (af_arg_eq(s, *len, "--"))
+			return af_arg_pop(argv, len);
+		if (loader != AF_LOAD_WINE)
+			return NULL;
+		if (af_arg_eq(s, *len, "--debugmsg") || af_arg_eq(s, *len, "--dll")) {
+			s = af_arg_pop(argv, len);
+			if (!s || (*len >= 2 && s[0] == '-' && s[1] == '-'))
+				return NULL;
+		} else if (!((*len > 11 && !memcmp(s, "--debugmsg=", 11)) ||
+			     (*len > 6 && !memcmp(s, "--dll=", 6)))) {
+			return NULL;
+		}
+	}
+	return NULL;
+}
+
+/* An owned app directory, or the exact Android linker, anchors the chain.
+ * A bare nested loader is accepted only after an app-owned loader. The
+ * caller has already checked the unique UID and live foreground owner.
  */
 static inline bool af_native_payload(const char *package, const char *args,
 				     size_t bytes, char *out, size_t cap)
 {
-	const char *end, *leaf, *payload;
+	struct af_argv argv = { args, bytes };
+	const char *leaf, *arg;
 	size_t pkglen = 0, len;
-	bool scope, linker;
+	unsigned int depth;
+	enum af_loader loader;
+	bool owned;
 
 	if (!out || !cap)
 		return false;
@@ -256,42 +330,59 @@ static inline bool af_native_payload(const char *package, const char *args,
 	if (!pkglen || pkglen == AF_NATIVE_ALIAS_CAP || package[0] == '.' ||
 	    package[pkglen - 1] == '.')
 		return false;
-	end = memchr(args, 0, bytes);
-	if (!end || end == args)
+	arg = af_arg_pop(&argv, &len);
+	if (!arg)
 		return false;
-	len = end - args;
-	scope = af_native_owner_path(args, len, package, pkglen, false);
-	linker = len == sizeof("/system/bin/linker64") - 1 &&
-		!memcmp(args, "/system/bin/linker64", len);
-	if (!scope && !linker)
+	owned = af_native_owner_path(arg, len, package, pkglen, false);
+	if (!owned && !af_arg_eq(arg, len, "/system/bin/linker64") &&
+	    !af_arg_eq(arg, len, "/apex/com.android.runtime/bin/linker64"))
 		return false;
-	if (scope) {
-		leaf = af_native_leaf(args, len, false);
-		len = end - leaf;
-		if (af_native_eq(leaf, len, "wineserver"))
-			return af_native_alias(leaf, len, out, cap);
-		if (!af_native_eq(leaf, len, "wine") && !af_native_eq(leaf, len, "wine64") &&
-		    !af_native_eq(leaf, len, "wine-preloader") &&
-		    !af_native_eq(leaf, len, "wine64-preloader"))
+
+	for (depth = 0; depth < 8; depth++) {
+		enum af_loader next;
+		const char *payload;
+		bool nested;
+
+		leaf = af_native_leaf(arg, len, false);
+		len -= leaf - arg;
+		loader = af_loader_name(leaf, len);
+		if (!loader)
 			return false;
-	}
-	payload = end + 1;
-	bytes -= payload - args;
-	end = memchr(payload, 0, bytes);
-	if (!end || end == payload)
-		return false;
-	len = end - payload;
-	if (linker && af_native_owner_path(payload, len, package, pkglen, false)) {
+		if (loader == AF_LOAD_SERVER)
+			return af_native_alias(leaf, len, out, cap);
+		payload = af_loader_arg(&argv, loader, &len);
+		if (!payload)
+			return false;
+
 		leaf = af_native_leaf(payload, len, false);
-		if (af_native_eq(leaf, end - leaf, "pulseaudio") ||
-		    af_native_eq(leaf, end - leaf, "jwm") ||
-		    af_native_eq(leaf, end - leaf, "wineserver"))
-			return af_native_alias(leaf, end - leaf, out, cap);
+		next = af_loader_name(leaf, len - (leaf - payload));
+		nested = loader == AF_LOAD_LINKER || loader == AF_LOAD_WRAPPER ||
+			 (loader == AF_LOAD_PRELOAD && next == AF_LOAD_WINE);
+		if (nested && next) {
+			if (af_native_owner_path(payload, len, package, pkglen, false))
+				owned = true;
+			else if (!owned || leaf != payload)
+				return false;
+			arg = payload;
+			continue;
+		}
+		if (loader == AF_LOAD_WRAPPER)
+			return false;
+		if (loader == AF_LOAD_LINKER &&
+		    af_native_owner_path(payload, len, package, pkglen, false)) {
+			size_t n = len - (leaf - payload);
+
+			if (af_native_eq(leaf, n, "pulseaudio") ||
+			    af_native_eq(leaf, n, "jwm") ||
+			    af_native_eq(leaf, n, "boot-linked.bin"))
+				return af_native_alias(leaf, n, out, cap);
+		}
+		if (!af_native_windows_path(payload, len, package, pkglen))
+			return false;
+		leaf = af_native_leaf(payload, len, true);
+		return af_native_exe_alias(leaf, len - (leaf - payload), out, cap);
 	}
-	if (!af_native_windows_path(payload, len, package, pkglen))
-		return false;
-	leaf = af_native_leaf(payload, len, true);
-	return af_native_exe_alias(leaf, end - leaf, out, cap);
+	return false;
 }
 
 #endif
