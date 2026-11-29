@@ -15,6 +15,7 @@ MOCK_TYPES = r"""
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "native_payload.h"
 
 #define TASK_COMM_LEN 16
 #define PROCESS_NAME_LEN 128
@@ -395,7 +396,7 @@ def main():
             + TESTS,
             encoding="utf-8",
         )
-        subprocess.run([args.cc, "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror",
+        subprocess.run([args.cc, "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-I", str(HERE),
                         "-Wno-unused-parameter", str(test), "-o", str(binary)], check=True)
         subprocess.run([str(binary)], check=True)
 
