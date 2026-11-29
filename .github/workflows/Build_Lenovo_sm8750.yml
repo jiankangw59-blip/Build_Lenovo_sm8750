@@ -922,7 +922,7 @@ jobs:
         if: ${{ inputs.enable_frame_policy }}
         run: |
           set -euo pipefail
-          for test in test_control test_fas_control; do
+          for test in test_control test_fas_control test_scene_limiter_feedback; do
             cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=undefined \
               "efficiency/frame_policy/$test.c" -o "$RUNNER_TEMP/$test"
             "$RUNNER_TEMP/$test"
