@@ -75,6 +75,14 @@ jobs:
             *) exit 1 ;;
           esac
           python3 efficiency/frame_policy/install_builtin.py --kernel "$kernel" --device "$FRAME_POLICY_TARGET" --for-kunit
+          if [ "$FRAME_POLICY_TARGET" = opd2413 ]; then
+            # The OEM backport reserves cgroup_root RCU storage per enabled subsystem.
+            config=efficiency/frame_policy/kunitconfig
+            printf '%s\n' CONFIG_CPUSETS=y CONFIG_CGROUP_SCHED=y CONFIG_CGROUP_CPUACCT=y CONFIG_MEMCG=y >> "$config"
+            report="$RUNNER_TEMP/frame-kunit-report"
+            cp "$config" "$report/kunit-requested.config"
+            (cd "$report" && sha256sum kunit-requested.config > kunit-requested.sha256)
+          fi
       - name: Check scheduler context and concurrent fence cleanup under lockdep and KASAN
         run: |
           python3 efficiency/frame_policy/run_kunit.py \
