@@ -2,6 +2,16 @@
 const assert = require("node:assert/strict"), fs = require("node:fs"), os = require("node:os"), path = require("node:path");
 const {spawnSync} = require("node:child_process");
 const {test} = require("node:test");
+const {frameSettingsProtocol} = require("./webroot/protocol.js");
+
+test("packaged default game table contains the same GameHub opt-in as WebUI", () => {
+  const defaults = name => path.join(__dirname, "defaults", name);
+  const load = name => JSON.parse(fs.readFileSync(defaults(name + ".json"), "utf8"));
+  const settings = load("settings");
+  assert.deepEqual(settings.games["com.antutu.ABenchMark"], [30, 45, 60, 90, 120, 130, 144]);
+  const encoded = frameSettingsProtocol(settings, load("seed"), load("scene-seed"), load("scene-aux-seed"));
+  assert.deepEqual(fs.readFileSync(defaults("games.bin")), Buffer.from(encoded.table));
+});
 
 test("private settings migration preserves GPU, Scene and every existing rule", () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "frame-private-migration-"));
