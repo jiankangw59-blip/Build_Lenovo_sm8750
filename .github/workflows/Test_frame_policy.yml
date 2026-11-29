@@ -20,6 +20,11 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
+      - name: Test GameHub renderer and Wine ownership predicates
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -fsanitize=undefined \
+            efficiency/frame_policy/test_gamehub_fas.c -o "$RUNNER_TEMP/test-gamehub-fas"
+          "$RUNNER_TEMP/test-gamehub-fas"
       - name: Check controller, ABI and source imports
         run: |
           set -euo pipefail

@@ -32,6 +32,7 @@
 #include <linux/threads.h>
 #include <linux/uaccess.h>
 #include <linux/uprobes.h>
+#include <linux/user_namespace.h>
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
 #include <trace/events/sched.h>
@@ -43,6 +44,7 @@
 #include "fas_task_load.h"
 #include "frame_rate.h"
 #include "game_constraints.h"
+#include "gamehub_fas.h"
 #include "scene_policy.h"
 #include "scene_aux.h"
 #include "scene_gpu_aux.h"
@@ -170,6 +172,8 @@ static u32 gpu_mode_original, gpu_mode_last;
 static bool gpu_mode_owned, gpu_mode_conflict;
 static struct task_struct *target;
 static struct mm_struct *target_mm;
+static struct task_struct *gamehub_workload;
+static struct mm_struct *gamehub_workload_mm;
 static struct file *probe_file;
 static struct uprobe_consumer consumer;
 static struct fp_call calls[FP_CALLS];
@@ -181,6 +185,7 @@ static struct {
 	char package[FP_PACKAGE];
 	bool valid, game, off;
 	bool inactive, feedback_expired;
+	u32 native_uid;
 	u64 provider_epoch, feedback_deadline;
 } pending_scene;
 static bool configured, source_valid, source_game, display_off, registered;
@@ -747,6 +752,14 @@ static void stop_game(void)
 		put_task_struct(target);
 		target = NULL;
 	}
+	if (gamehub_workload_mm) {
+		mmput(gamehub_workload_mm);
+		gamehub_workload_mm = NULL;
+	}
+	if (gamehub_workload) {
+		put_task_struct(gamehub_workload);
+		gamehub_workload = NULL;
+	}
 }
 
 static struct task_struct *find_game(const char *package)
@@ -787,6 +800,102 @@ static struct task_struct *find_game(const char *package)
 		put_task_struct(leaders[i]);
 	kvfree(leaders);
 	return full ? ERR_PTR(-EAGAIN) : result;
+}
+
+/* Called in the control worker, not in the task hook. A game-list row is
+ * opt-in for GameHub; only a verified owner and the observed renderer/child
+ * pair may turn that row into a game session. A launcher is not sufficient.
+ */
+struct fp_gamehub_pair {
+	struct task_struct *renderer, *workload;
+};
+
+static bool gamehub_listed(void)
+{
+	unsigned int i;
+
+	if (!game_rules)
+		return false;
+	for (i = 0; i < game_rules->count; i++)
+		if (!strcmp(game_rules->rules[i].package, FP_GAMEHUB))
+			return true;
+	return false;
+}
+
+static void gamehub_pair_put(struct fp_gamehub_pair *pair)
+{
+	if (pair->renderer)
+		put_task_struct(pair->renderer);
+	if (pair->workload)
+		put_task_struct(pair->workload);
+	*pair = (struct fp_gamehub_pair){};
+}
+
+static bool gamehub_uid(struct task_struct *task, u32 uid)
+{
+	return uid && uid_eq(task_uid(task), make_kuid(&init_user_ns, uid));
+}
+
+static void find_gamehub_pair(u32 uid, struct fp_gamehub_pair *pair)
+{
+	struct task_struct **children, *renderer, *child, *workload = NULL;
+	char argv[384];
+	unsigned int count = 0, i;
+	bool full = false, ambiguous = false, related;
+	enum { MAX_GAMEHUB_CHILDREN = 128 };
+	int length;
+
+	renderer = find_game(FP_GAMEHUB_RENDERER);
+	if (IS_ERR_OR_NULL(renderer))
+		return;
+	if (!gamehub_uid(renderer, uid))
+		goto release_renderer;
+	children = kcalloc(MAX_GAMEHUB_CHILDREN, sizeof(*children), GFP_KERNEL);
+	if (!children)
+		goto release_renderer;
+	read_lock(&tasklist_lock);
+	list_for_each_entry(child, &renderer->children, sibling) {
+		if (!gamehub_uid(child, uid) ||
+		    (READ_ONCE(child->flags) & (PF_KTHREAD | PF_EXITING)))
+			continue;
+		if (count == MAX_GAMEHUB_CHILDREN) {
+			full = true;
+			break;
+		}
+		get_task_struct(child);
+		children[count++] = child;
+	}
+	read_unlock(&tasklist_lock);
+	if (!full)
+		for (i = 0; i < count; i++) {
+			child = children[i];
+			length = get_cmdline(child, argv, sizeof(argv));
+			if (length <= 0 || !fp_gamehub_watchdogs2(argv, length))
+				continue;
+			if (workload) {
+				ambiguous = true;
+				break;
+			}
+			workload = child;
+		}
+	if (workload && !ambiguous) {
+		rcu_read_lock();
+		related = rcu_access_pointer(workload->real_parent) == renderer;
+		rcu_read_unlock();
+		if (related && !(READ_ONCE(renderer->flags) & PF_EXITING) &&
+		    !(READ_ONCE(workload->flags) & PF_EXITING)) {
+			get_task_struct(workload);
+			pair->renderer = renderer;
+			pair->workload = workload;
+		}
+	}
+	while (count)
+		put_task_struct(children[--count]);
+	kfree(children);
+	if (pair->renderer)
+		return;
+release_renderer:
+	put_task_struct(renderer);
 }
 
 static bool probe_filter(struct uprobe_consumer *self, enum uprobe_filter_ctx context,
@@ -1098,7 +1207,7 @@ out:
 	return 0;
 }
 
-static int start_game(void)
+static int start_game_pair(struct fp_gamehub_pair *pair)
 {
 	const struct fp_game_rule *rule = active_game_rule();
 	u8 bytes[sizeof(configuration.probe_bytes)];
@@ -1115,7 +1224,18 @@ static int start_game(void)
 		test_activity_present_at_game_start = status.registered || status.deadline_valid;
 	}
 #endif
-	target = find_game(foreground);
+	if (pair && pair->renderer) {
+		target = pair->renderer;
+		gamehub_workload = pair->workload;
+		*pair = (struct fp_gamehub_pair){};
+		gamehub_workload_mm = get_task_mm(gamehub_workload);
+		if (!gamehub_workload_mm) {
+			error = -ESRCH;
+			goto fail;
+		}
+	} else {
+		target = find_game(foreground);
+	}
 	if (IS_ERR(target)) {
 		error = PTR_ERR(target);
 		target = NULL;
@@ -1163,6 +1283,11 @@ fail:
 	return error;
 }
 
+static int start_game(void)
+{
+	return start_game_pair(NULL);
+}
+
 static void scene_activity_changed(u64 epoch, bool inactive)
 {
 	unsigned long flags;
@@ -1171,7 +1296,8 @@ static void scene_activity_changed(u64 epoch, bool inactive)
 	/* Backend notifier never takes config_lock: sync teardown cannot self-deadlock. */
 	spin_lock_irqsave(&frame_lock, flags);
 	if (epoch == scene_activity_epoch && READ_ONCE(configured) && pending_scene.valid &&
-	    !pending_scene.game && !pending_scene.off && pending_scene.inactive != inactive) {
+	    !pending_scene.game && !READ_ONCE(gamehub_workload) &&
+	    !pending_scene.off && pending_scene.inactive != inactive) {
 		pending_scene.inactive = inactive;
 		generation++;
 		scene_inactive_events += inactive;
@@ -1263,6 +1389,7 @@ static void reconcile_scene_activity(void)
 static void apply_control(struct work_struct *work)
 {
 	typeof(pending_scene) next;
+	struct fp_gamehub_pair pair = {};
 	unsigned long flags;
 	u64 epoch;
 	bool aux_applied = false;
@@ -1280,8 +1407,19 @@ static void apply_control(struct work_struct *work)
 	if (clear_gesture)
 		scene_activity_backend_set_feedback(0, NULL, NULL);
 	if (applied_generation == epoch && target &&
-	    !(READ_ONCE(target->flags) & PF_EXITING) && READ_ONCE(target->mm) == target_mm)
+	    !(READ_ONCE(target->flags) & PF_EXITING) && READ_ONCE(target->mm) == target_mm &&
+	    (!gamehub_workload ||
+	     (!(READ_ONCE(gamehub_workload->flags) & PF_EXITING) &&
+	      READ_ONCE(gamehub_workload->mm) == gamehub_workload_mm)))
 		goto out;
+	if (next.valid && !strcmp(next.package, FP_GAMEHUB)) {
+		if (configured && !next.off && next.native_uid && gamehub_listed())
+			find_gamehub_pair(next.native_uid, &pair);
+		next.game = pair.renderer != NULL;
+		/* Ignore auxiliary events when the launcher has no game child. */
+		if (!next.game && !target && scene_active && applied_generation == epoch)
+			goto out;
+	}
 	/*
 	 * This is the sole transition point. All old requests are removed before
 	 * either branch starts. Queued frame work checks the new generation.
@@ -1341,8 +1479,18 @@ static void apply_control(struct work_struct *work)
 		reconcile_scene_activity();
 		fp_scene_aux_apply(foreground, true, false, false, false, epoch, &generation);
 		aux_applied = true;
-		last_error = start_game();
-	} else {
+		if (pair.renderer) {
+			last_error = start_game_pair(&pair);
+			if (last_error) {
+				source_game = false;
+				aux_applied = false;
+				last_error = 0; /* A container probe failure falls back to Scene. */
+			}
+		} else {
+			last_error = start_game();
+		}
+	}
+	if (!source_game || display_off) {
 		scene_profile = fp_scene_select(scene_table, foreground, source_game,
 					       display_off, next.inactive);
 		/* An explicit ignored profile owns no CPU, GPU or PMU resources. */
@@ -1382,6 +1530,7 @@ static void apply_control(struct work_struct *work)
 		configured = false;
 	}
 out:
+	gamehub_pair_put(&pair);
 	if (!aux_applied)
 		fp_scene_aux_apply(foreground, source_game, display_off, next.inactive,
 			configured && source_valid && !observe_only() &&
@@ -1855,7 +2004,8 @@ static void game_switch(void *data, bool preempt, struct task_struct *previous,
 	if (!READ_ONCE(game_active))
 		return;
 	sample = &game_cpus[raw_smp_processor_id()];
-	if (previous->mm != READ_ONCE(target_mm) && next->mm != READ_ONCE(target_mm) &&
+	if (!fp_gamehub_account(previous->mm, READ_ONCE(target_mm), READ_ONCE(gamehub_workload_mm)) &&
+	    !fp_gamehub_account(next->mm, READ_ONCE(target_mm), READ_ONCE(gamehub_workload_mm)) &&
 	    !READ_ONCE(sample->running))
 		return;
 	spin_lock_irqsave(&frame_lock, flags);
@@ -1868,7 +2018,7 @@ static void game_switch(void *data, bool preempt, struct task_struct *previous,
 			sample->runtime_ns += runtime - sample->running_runtime;
 	}
 	sample->running = NULL;
-	if (next->mm == target_mm) {
+	if (fp_gamehub_account(next->mm, target_mm, gamehub_workload_mm)) {
 		sample->running_runtime = READ_ONCE(next->se.sum_exec_runtime);
 		sample->running = next;
 	}
@@ -1919,16 +2069,17 @@ static int compare_fas_tasks(const void *a, const void *b)
 static int snapshot_fas_tasks(struct fp_fas_task_sample **out, u32 *out_count)
 {
 	struct fp_fas_task_sample *samples;
-	struct task_struct *task;
-	u32 capacity, count, attempt;
-	int nr_threads;
+	struct task_struct *task, *leaders[] = {target, gamehub_workload};
+	u32 capacity, count, attempt, i;
 	bool full;
 
 	if (!target || nr_cpu_ids > 64)
 		return -ENODEV;
-	/* target's task reference pins its signal struct. nr_threads is signed. */
-	nr_threads = READ_ONCE(target->signal->nr_threads);
-	capacity = (u32)max(nr_threads, 1) + 16U;
+	/* Under config_lock both leader references pin their signal structs. */
+	capacity = 16U;
+	for (i = 0; i < ARRAY_SIZE(leaders); i++)
+		if (leaders[i])
+			capacity += (u32)max(READ_ONCE(leaders[i]->signal->nr_threads), 1);
 	for (attempt = 0; attempt < 3; attempt++) {
 		samples = kvmalloc_array(capacity, sizeof(*samples), GFP_KERNEL);
 		if (!samples)
@@ -1936,19 +2087,24 @@ static int snapshot_fas_tasks(struct fp_fas_task_sample **out, u32 *out_count)
 		count = 0;
 		full = false;
 		rcu_read_lock();
-		for_each_thread(target, task) {
-			if (READ_ONCE(task->mm) != target_mm || (READ_ONCE(task->flags) & PF_EXITING))
+		for (i = 0; i < ARRAY_SIZE(leaders) && !full; i++) {
+			if (!leaders[i])
 				continue;
-			if (count == capacity) {
-				full = true;
-				break;
+			for_each_thread(leaders[i], task) {
+				if (!fp_gamehub_account(READ_ONCE(task->mm), target_mm, gamehub_workload_mm) ||
+				    (READ_ONCE(task->flags) & PF_EXITING))
+					continue;
+				if (count == capacity) {
+					full = true;
+					break;
+				}
+				samples[count++] = (struct fp_fas_task_sample){
+					.tid = task_pid_nr(task), .cpu = task_cpu(task),
+					.start_time = task->start_boottime,
+					.runtime_ns = READ_ONCE(task->se.sum_exec_runtime),
+					.allowed_mask = READ_ONCE(cpumask_bits(&task->cpus_mask)[0]),
+				};
 			}
-			samples[count++] = (struct fp_fas_task_sample){
-				.tid = task_pid_nr(task), .cpu = task_cpu(task),
-				.start_time = task->start_boottime,
-				.runtime_ns = READ_ONCE(task->se.sum_exec_runtime),
-				.allowed_mask = READ_ONCE(cpumask_bits(&task->cpus_mask)[0]),
-			};
 		}
 		rcu_read_unlock();
 		if (!full) {
@@ -2415,17 +2571,25 @@ void frame_policy_scene_full(const char *package, bool off, bool game, u64 sourc
 void frame_policy_scene_context(const char *package, bool off, bool game,
 				u64 source_epoch, u64 feedback_deadline)
 {
+	frame_policy_scene_context_owned(package, off, game, source_epoch, feedback_deadline, 0);
+}
+
+void frame_policy_scene_context_owned(const char *package, bool off, bool game,
+				      u64 source_epoch, u64 feedback_deadline, u32 native_uid)
+{
 	unsigned long flags;
 	bool valid = package && *package;
 	bool recheck_source = false;
 	u64 now = scene_feedback_boottime();
 
+	if (!valid || off || strcmp(package, FP_GAMEHUB) || native_uid < 10000 || native_uid >= 100000)
+		native_uid = 0;
 	if (!valid || off || game || !fp_scene_feedback_valid_source(now, feedback_deadline))
 		feedback_deadline = 0;
 	/* The affinity/event provider must never wait for PMU or probe teardown. */
 	spin_lock_irqsave(&frame_lock, flags);
 	if (pending_scene.valid == valid && pending_scene.game == (valid && game) &&
-	    pending_scene.off == off &&
+	    pending_scene.off == off && pending_scene.native_uid == native_uid &&
 	    !strncmp(pending_scene.package, valid ? package : "", sizeof(pending_scene.package))) {
 		if (pending_scene.provider_epoch == source_epoch) {
 			u64 previous_deadline = pending_scene.feedback_deadline;
@@ -2443,7 +2607,7 @@ void frame_policy_scene_context(const char *package, bool off, bool game,
 			recheck_source = feedback_deadline != previous_deadline;
 			goto unchanged;
 		}
-		if (valid && game && !off) {
+		if (valid && !off && (game || (native_uid && READ_ONCE(gamehub_workload)))) {
 			/* Keep latest visible/windowed epoch for a later Scene transition,
 			 * but never reprobe a continuing game's unchanged owner/package.
 			 */
@@ -2455,6 +2619,7 @@ void frame_policy_scene_context(const char *package, bool off, bool game,
 	strscpy(pending_scene.package, pending_scene.valid ? package : "",
 		 sizeof(pending_scene.package));
 	pending_scene.game = pending_scene.valid && game;
+	pending_scene.native_uid = native_uid;
 	pending_scene.off = off;
 	pending_scene.inactive = false;
 	pending_scene.feedback_deadline = feedback_deadline;
@@ -2502,9 +2667,24 @@ void frame_policy_task_event(struct task_struct *task)
 		spin_unlock_irqrestore(&frame_lock, flags);
 		dma_fence_put(pending_fence);
 	}
-	if (!policy_wq || task != task->group_leader || !READ_ONCE(source_game))
+	if (!policy_wq || task != task->group_leader)
+		return;
+	if (task == READ_ONCE(gamehub_workload) ||
+	    (!READ_ONCE(target) && gamehub_uid(task, READ_ONCE(pending_scene.native_uid)))) {
+		queue_work(policy_wq, &control_work);
+		return;
+	}
+	if (!READ_ONCE(source_game))
 		return;
 	if (!READ_ONCE(target) || READ_ONCE(target) == task)
+		queue_work(policy_wq, &control_work);
+}
+
+void frame_policy_gamehub_rename(struct task_struct *task, const char *name)
+{
+	if (READ_ONCE(configured) && policy_wq && task == task->group_leader &&
+	    !READ_ONCE(target) && !strcmp(name, "WatchDogs2.exe") &&
+	    gamehub_uid(task, READ_ONCE(pending_scene.native_uid)))
 		queue_work(policy_wq, &control_work);
 }
 
@@ -2986,8 +3166,8 @@ static int format_policy_status(char *status, size_t capacity, const struct sab_
 		"abi=%u\nconfigured=%u\nobserve=%u\nowner=%s\nforeground=%s\n"
 		"features=cpu,scene_pmu,game_frames,gpu,gpu_file_credentials,game_relations,fps_per_game,"
 		"scene_table,scene_activity,scene_aux,fas_common_p,fas_tuning,fas_task_util,fas_util_limit_v1,"
-		"scene_feedback_safe_v1\n"
-		"game_pid=%d\nprobe=%u\ngeneration=%llu\napplied_generation=%llu\n"
+		"scene_feedback_safe_v1,gamehub_dual_mm_v1\n"
+		"game_pid=%d\ngamehub_workload_pid=%d\nprobe=%u\ngeneration=%llu\napplied_generation=%llu\n"
 		"frames=%llu\nselected_frames=%llu\nframe_errors=%llu\nlevel=%u\n"
 		"qualified_fps=%u\n"
 		"fas_steps=%llu\nfas_late_steps=%llu\nfas_overflows=%llu\n"
@@ -3022,7 +3202,8 @@ static int format_policy_status(char *status, size_t capacity, const struct sab_
 		"gpu_aux_rollback_error=%d\ngpu_aux_writes=%llu\ngpu_aux_restores=%llu\n"
 		"switches=%llu\nscene_samples=%llu\nlast_error=%d\nlast_error_stage=%s\n",
 		FP_ABI, configured, observe_only(), game_active ? "frame" : scene_active ? "scene" : "idle",
-		foreground, target ? task_pid_nr(target) : 0, registered, epoch,
+		foreground, target ? task_pid_nr(target) : 0,
+		gamehub_workload ? task_pid_nr(gamehub_workload) : 0, registered, epoch,
 		applied_generation, frames, used, errors, level, fps,
 		fas_steps, fas_late_steps, overflows, fas_effective_mfps, fas_last_adjustment,
 		fas_tuning.mode, fas_tuning.margin_base_mfps, fas_feedback.util_offset_mfps,

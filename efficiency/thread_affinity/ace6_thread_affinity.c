@@ -692,6 +692,7 @@ static void on_fork(void *data, struct task_struct *parent, struct task_struct *
 
 static void on_rename(void *data, struct task_struct *task, const char *name)
 {
+	frame_policy_gamehub_rename(task, name);
 	queue_event(task, NULL, false);
 }
 
@@ -958,9 +959,11 @@ static int replace_policy(struct affinity_policy *next)
 	struct thread_lease *lease;
 	struct hlist_node *tmp;
 	unsigned int bucket;
+	u32 previous_native_uid, current_native_uid;
 	int ret = 0;
 
 	mutex_lock(&policy_lock);
+	previous_native_uid = native_scene_active(scene) ? policy->native_uid : 0;
 	if (!next->count) {
 		release_policy();
 		free_policy(next);
@@ -986,6 +989,11 @@ static int replace_policy(struct affinity_policy *next)
 	}
 	apply_snapshot(NULL, false);
 out:
+	current_native_uid = native_scene_active(scene) ? policy->native_uid : 0;
+	if (scene && current_native_uid != previous_native_uid)
+		frame_policy_scene_context_owned(scene->foreground, scene->display_off,
+			scene->game, scene_source_epoch, scene->feedback_deadline_ns,
+			current_native_uid);
 	if (!ret)
 		revision++;
 	release_snapshot(&snapshot);
@@ -1013,8 +1021,9 @@ static int replace_scene(struct file *file, struct scene_context *next)
 		/* A fresh update may renew feedback without changing thread rules. */
 		if (next->feedback_deadline_ns != previous->feedback_deadline_ns) {
 			previous->feedback_deadline_ns = next->feedback_deadline_ns;
-			frame_policy_scene_context(next->foreground, next->display_off,
-				next->game, scene_source_epoch, next->feedback_deadline_ns);
+			frame_policy_scene_context_owned(next->foreground, next->display_off,
+				next->game, scene_source_epoch, next->feedback_deadline_ns,
+				native_scene_active(next) ? policy->native_uid : 0);
 		}
 		goto out;
 	}
@@ -1033,9 +1042,10 @@ static int replace_scene(struct file *file, struct scene_context *next)
 		stop_game();
 	scene = next;
 	/* A real visible/windowed change invalidates old input/load deadlines too. */
-	frame_policy_scene_context(next ? next->foreground : NULL,
+	frame_policy_scene_context_owned(next ? next->foreground : NULL,
 		next && next->display_off, next && next->game, ++scene_source_epoch,
-		next ? next->feedback_deadline_ns : 0);
+		next ? next->feedback_deadline_ns : 0,
+		next && native_scene_active(next) ? policy->native_uid : 0);
 	WRITE_ONCE(scene_owner, next ? file : NULL);
 	context_switches++;
 	if (rescan && ret) {
