@@ -537,8 +537,13 @@ int watch_context(const char *node, const char *brightness, const char *games)
 			context_dirty = true;
 		} else if (events[2].revents & POLLIN) {
 			uint64_t expirations;
+			ssize_t count = read(feedback_timer, &expirations, sizeof(expirations));
 
-			(void)read(feedback_timer, &expirations, sizeof(expirations));
+			if (count != (ssize_t)sizeof(expirations) &&
+			    (count >= 0 || (errno != EAGAIN && errno != EINTR))) {
+				close(feedback_timer);
+				feedback_timer = -1;
+			}
 			context_dirty = true;
 		}
 		context_dirty = context_dirty || events[3].revents;
