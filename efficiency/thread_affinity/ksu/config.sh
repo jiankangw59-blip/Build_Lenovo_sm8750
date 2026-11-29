@@ -66,6 +66,11 @@ fi
 for name in template_rules.prop app_profile_rules.prop app_profile_rules.profiles auto_rules.prop measured_game_rules.prop; do
 	[ ! -f "$rules/$name" ] || ln -s "$rules/$name" "$stage/$name"
 done
+# The optional owner file must be a regular file in both live and staging trees.
+if [ -e "$rules/native-owner.prop" ] || [ -L "$rules/native-owner.prop" ]; then
+	[ -f "$rules/native-owner.prop" ] && [ ! -L "$rules/native-owner.prop" ] || fail 'Invalid native-owner.prop.'
+	cp -p "$rules/native-owner.prop" "$stage/native-owner.prop"
+fi
 "$controller" check "$stage" >/dev/null
 cp -p "$manual" "$stage/original"
 mv -f "$stage/applist.prop" "$manual"

@@ -10,6 +10,7 @@
 #include <linux/string.h>
 
 #define PROCESS_NAME_LEN 128
+#define NATIVE_RULE_PREFIX "native:"
 #define THREAD_PATTERN_LEN 64
 #define RULE_BUCKETS 256
 #define THREAD_BUCKETS 16
@@ -72,6 +73,9 @@ struct affinity_policy {
 	struct list_head selectors;
 	struct list_head profiles;
 	char adaptive_scope[PROCESS_NAME_LEN];
+	char native_package[PROCESS_NAME_LEN];
+	unsigned int native_uid;
+	unsigned int native_rules;
 	unsigned int count;
 	unsigned int stored_rules;
 	unsigned int wire_lines;
@@ -241,6 +245,54 @@ static void add_thread_rule(struct affinity_thread_set *threads, struct affinity
 		threads->fallback_max[scope] = max(threads->fallback_max[scope], thread_weight(scope, rule));
 }
 
+static bool native_rule_key(const char *name)
+{
+	return !strncmp(name, NATIVE_RULE_PREFIX, sizeof(NATIVE_RULE_PREFIX) - 1);
+}
+
+static bool native_payload_key_valid(const char *key)
+{
+	const char *s = key + sizeof(NATIVE_RULE_PREFIX) - 1;
+	size_t len = strlen(s);
+
+	if (!len || s[0] == ' ' || s[len - 1] == ' ')
+		return false;
+	for (; *s; ++s)
+		if (!(*s >= 'a' && *s <= 'z') && !isdigit(*s) &&
+		    !strchr("._- ", *s))
+			return false;
+	return true;
+}
+
+static int parse_native_scope(struct affinity_policy *policy, char *scope)
+{
+	char *uid = strsep(&scope, "\t");
+	const char *p;
+	unsigned int value;
+	bool dot = false, component = false;
+
+	if (!scope || !*scope || kstrtouint(uid, 10, &value) ||
+	    value < 10000 || value >= 100000)
+		return -EINVAL;
+	for (p = scope; *p; ++p) {
+		if (*p == '.') {
+			if (!component)
+				return -EINVAL;
+			dot = true;
+			component = false;
+		} else if (isalnum(*p) || *p == '_') {
+			component = true;
+		} else {
+			return -EINVAL;
+		}
+	}
+	if (!component || !dot ||
+	    strscpy(policy->native_package, scope, sizeof(policy->native_package)) < 0)
+		return -EINVAL;
+	policy->native_uid = value;
+	return 0;
+}
+
 static int parse_rule(struct affinity_policy *policy, char *line)
 {
 	struct affinity_rule *rule = &policy->rules[policy->stored_rules];
@@ -259,6 +311,11 @@ static int parse_rule(struct affinity_policy *policy, char *line)
 		return ret;
 	if (!*process)
 		return -EINVAL;
+	if (native_rule_key(process)) {
+		if (!policy->native_uid || !rule->manual || !native_payload_key_valid(process))
+			return -EINVAL;
+		policy->native_rules++;
+	}
 	selector = get_selector(policy, process);
 	if (IS_ERR(selector))
 		return PTR_ERR(selector);
@@ -303,6 +360,8 @@ static int bind_profile(struct affinity_policy *policy, struct affinity_profile 
 		return -EINVAL;
 	if (profile->count > MAX_RULES - policy->count)
 		return -E2BIG;
+	if (native_rule_key(text))
+		return -EINVAL;
 	selector = get_selector(policy, text);
 	if (IS_ERR(selector))
 		return PTR_ERR(selector);
@@ -396,6 +455,12 @@ static struct affinity_policy *parse_policy(char *data, size_t size)
 			}
 			continue;
 		}
+		if (!strncmp(line, "?native\t", 8) && !policy->wire_lines && !policy->native_uid) {
+			ret = parse_native_scope(policy, line + 8);
+			if (ret)
+				goto invalid;
+			continue;
+		}
 		policy->wire_lines++;
 		if (!strncmp(line, "@profile ", 9)) {
 			if (!profiles)
@@ -417,7 +482,7 @@ static struct affinity_policy *parse_policy(char *data, size_t size)
 		if (ret)
 			goto invalid;
 	}
-	if ((policy->wire_lines || policy->adaptive_scope[0]) && !policy->count) {
+	if ((policy->wire_lines || policy->adaptive_scope[0] || policy->native_uid) && !policy->count) {
 		ret = -EINVAL;
 		goto invalid;
 	}
@@ -474,6 +539,24 @@ static void match_selector(const struct affinity_selector *selector, const char 
 	list_for_each_entry(binding, &selector->bindings, node)
 		match_threads(selector, &binding->profile->threads, thread, bucket,
 			      binding->first_index, best);
+}
+
+/* Only an exact, explicit native selector may take ownership. Global and
+ * wildcard fallback selectors must not observe synthetic process keys. */
+static struct affinity_match select_native_rule(const struct affinity_policy *p,
+						const char *process, const char *thread)
+{
+	const struct affinity_selector *selector;
+	struct affinity_match best = {};
+	size_t length = strlen(process);
+
+	hlist_for_each_entry(selector, &p->exact[process_bucket(process, length)], node) {
+		if (selector->key_length != length || strcmp(selector->name, process))
+			continue;
+		match_selector(selector, thread, thread_bucket(thread), &best);
+		break;
+	}
+	return best;
 }
 
 static struct affinity_match select_rule(const struct affinity_policy *p,

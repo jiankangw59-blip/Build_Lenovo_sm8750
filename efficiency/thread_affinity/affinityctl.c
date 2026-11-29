@@ -3,17 +3,28 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include "adaptive_watch.h"
 
+#ifndef DEVICE
 #define DEVICE "/dev/ace6_thread_affinity"
+#endif
+#ifndef PACKAGES_LIST
+#define PACKAGES_LIST "/data/system/packages.list"
+#endif
 #define MAX_BYTES (512 * 1024)
 #define MAX_PROFILES 512
 #define STATUS_BYTES 1536
+#define MAX_PACKAGE_NAME 127
+#define APP_UID_FIRST 10000U
+#define APP_UID_END 100000U
+#define NATIVE_OWNER_FILE "native-owner.prop"
 #define SCENE_PATH "/data/user/0/com.omarea.vtools/files/xiaocaiye_a11y_state"
 #define DISPLAY_PATH "/sys/class/backlight/panel0-backlight/brightness"
 
@@ -30,6 +41,19 @@ static size_t append_bytes(char *buffer, size_t used, const char *text, size_t l
 	}
 	memcpy(buffer + used, text, length);
 	return used + length;
+}
+
+static bool native_selector(const char *selector)
+{
+	return !strncmp(selector, "native:", sizeof("native:") - 1);
+}
+
+static void require_native_owner(const char *selector, bool native_owner)
+{
+	if (!native_owner && native_selector(selector)) {
+		fprintf(stderr, "Native selector requires " NATIVE_OWNER_FILE "\n");
+		exit(1);
+	}
 }
 
 static size_t append_row(char *buffer, size_t used, size_t tier, const char *selector,
@@ -58,7 +82,8 @@ struct shared_profile {
 	bool emitted;
 };
 
-static size_t append_profiles(char *buffer, size_t used, FILE *file, bool compact)
+static size_t append_profiles(char *buffer, size_t used, FILE *file, bool compact,
+			      bool native_owner)
 {
 	struct shared_profile profiles[MAX_PROFILES] = {};
 	struct shared_profile *current = NULL;
@@ -97,6 +122,7 @@ static size_t append_profiles(char *buffer, size_t used, FILE *file, bool compac
 			}
 			if (*tail != ' ' || !profile->body || !tail[1] || strpbrk(tail + 1, " \t"))
 				goto invalid;
+			require_native_owner(tail + 1, native_owner);
 			current = NULL;
 			if (compact) {
 				/* Legacy concatenation can give these selectors a different meaning. */
@@ -151,7 +177,7 @@ static size_t append_profiles(char *buffer, size_t used, FILE *file, bool compac
 			perror("rewind app profile rules");
 			exit(1);
 		}
-		return append_profiles(buffer, initial, file, false);
+		return append_profiles(buffer, initial, file, false, native_owner);
 	}
 	return used;
 invalid:
@@ -160,7 +186,7 @@ invalid:
 }
 
 static size_t append_source(char *buffer, size_t used, const char *dir, size_t tier,
-			    bool compact)
+			    bool compact, bool native_owner)
 {
 	char path[4096];
 	char *line = NULL;
@@ -175,7 +201,7 @@ static size_t append_source(char *buffer, size_t used, const char *dir, size_t t
 		}
 		file = fopen(path, "r");
 		if (file) {
-			used = append_profiles(buffer, used, file, compact);
+			used = append_profiles(buffer, used, file, compact, native_owner);
 			fclose(file);
 			return used;
 		}
@@ -205,6 +231,7 @@ static size_t append_source(char *buffer, size_t used, const char *dir, size_t t
 			fprintf(stderr, "NUL byte in %s\n", path);
 			exit(1);
 		}
+		require_native_owner(start, native_owner);
 		length -= start - line;
 		while (length && isspace((unsigned char)start[length - 1]))
 			length--;
@@ -236,24 +263,171 @@ static ssize_t read_status(char *data, size_t size)
 	return n;
 }
 
-static bool supports_profile_wire(void)
+static bool supports_capability(const char *cap)
 {
-	const char cap[] = "profile_wire=1";
 	char data[STATUS_BYTES];
 	ssize_t n = read_status(data, sizeof(data));
 	const char *line = data;
+	size_t length = strlen(cap);
 
 	while (n > 0) {
 		const char *end = memchr(line, '\n', (size_t)n);
 
 		if (!end)
 			break;
-		if ((size_t)(end - line) == sizeof(cap) - 1 && !memcmp(line, cap, sizeof(cap) - 1))
+		if ((size_t)(end - line) == length && !memcmp(line, cap, length))
 			return true;
 		n -= end - line + 1;
 		line = end + 1;
 	}
 	return false;
+}
+
+static bool valid_package_name(const char *name)
+{
+	bool first = true, dotted = false;
+
+	for (const char *p = name; *p; ++p) {
+		bool letter = (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z');
+
+		if (*p == '.') {
+			if (first)
+				return false;
+			first = true;
+			dotted = true;
+		} else {
+			if (!letter && (first || (*p != '_' && (*p < '0' || *p > '9'))))
+				return false;
+			first = false;
+		}
+	}
+	return dotted && !first;
+}
+
+static FILE *open_regular(const char *path)
+{
+	struct stat info;
+	int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+	FILE *file;
+
+	if (fd < 0)
+		return NULL;
+	if (fstat(fd, &info) < 0) {
+		int saved = errno;
+
+		close(fd);
+		errno = saved;
+		return NULL;
+	}
+	if (!S_ISREG(info.st_mode)) {
+		close(fd);
+		errno = EINVAL;
+		return NULL;
+	}
+	file = fdopen(fd, "r");
+	if (!file) {
+		int saved = errno;
+
+		close(fd);
+		errno = saved;
+	}
+	return file;
+}
+
+/* Missing file opts out; an unreadable or malformed file must fail closed. */
+static bool read_native_owner(const char *dir, char name[MAX_PACKAGE_NAME + 1])
+{
+	char path[4096], input[MAX_PACKAGE_NAME + 3];
+	FILE *file;
+	size_t n;
+
+	if (snprintf(path, sizeof(path), "%s/" NATIVE_OWNER_FILE, dir) >= (int)sizeof(path)) {
+		fprintf(stderr, "Configuration path too long\n");
+		exit(1);
+	}
+	file = open_regular(path);
+	if (!file) {
+		if (errno == ENOENT)
+			return false;
+		perror(path);
+		exit(1);
+	}
+	n = fread(input, 1, sizeof(input), file);
+	bool invalid = ferror(file) || n == sizeof(input) || memchr(input, '\0', n);
+
+	fclose(file);
+	if (n && input[n - 1] == '\n') {
+		n--;
+		if (n && input[n - 1] == '\r')
+			n--;
+	}
+	if (!invalid && n && n <= MAX_PACKAGE_NAME) {
+		memcpy(name, input, n);
+		name[n] = '\0';
+		if (valid_package_name(name))
+			return true;
+	}
+	fprintf(stderr, "%s must contain exactly one Android package name\n", path);
+	exit(1);
+}
+
+static unsigned int resolve_native_uid(const char *owner)
+{
+	static const char space[] = " \t\r\n";
+	unsigned char *seen;
+	unsigned int owner_uid = 0;
+	char *line = NULL;
+	FILE *file = open_regular(PACKAGES_LIST);
+	size_t size = 0;
+	ssize_t n;
+
+	if (!file) {
+		perror(PACKAGES_LIST);
+		exit(1);
+	}
+	/* One snapshot pass: 2 represents any number of UID aliases. */
+	seen = calloc(APP_UID_END - APP_UID_FIRST, sizeof(*seen));
+	if (!seen) {
+		perror("allocate package UID set");
+		exit(1);
+	}
+	while ((n = getline(&line, &size, file)) >= 0) {
+		char *save, *package, *digits, *tail;
+		unsigned long uid;
+
+		if (memchr(line, '\0', (size_t)n))
+			goto invalid;
+		package = strtok_r(line, space, &save);
+		if (!package)
+			continue;
+		digits = strtok_r(NULL, space, &save);
+		if (!digits || digits[strspn(digits, "0123456789")])
+			goto invalid;
+		errno = 0;
+		uid = strtoul(digits, &tail, 10);
+		if (errno || tail == digits || *tail || uid > UINT_MAX)
+			goto invalid;
+		if (uid >= APP_UID_FIRST && uid < APP_UID_END && seen[uid - APP_UID_FIRST] < 2)
+			seen[uid - APP_UID_FIRST]++;
+		if (!strcmp(package, owner)) {
+			if (owner_uid || uid < APP_UID_FIRST || uid >= APP_UID_END)
+				goto invalid;
+			owner_uid = (unsigned int)uid;
+		}
+	}
+	if (!feof(file) || ferror(file) || !owner_uid || seen[owner_uid - APP_UID_FIRST] != 1)
+		goto invalid;
+	free(line);
+	free(seen);
+	fclose(file);
+	return owner_uid;
+
+invalid:
+	fprintf(stderr, "Cannot resolve a unique app UID for %s from %s\n", owner, PACKAGES_LIST);
+	free(line);
+	free(seen);
+	fclose(file);
+	exit(1);
 }
 
 static int status(void)
@@ -277,7 +451,8 @@ int main(int argc, char **argv)
 	bool dump_compact = argc == 3 && !strcmp(argv[1], "dump-compact");
 	bool clear = argc == 2 && !strcmp(argv[1], "clear");
 	char *buffer;
-	size_t used = 0, tier;
+	size_t used = 0, rule_begin = 0, tier;
+	bool native_owner = false;
 	ssize_t n;
 	int fd;
 
@@ -317,14 +492,34 @@ int main(int argc, char **argv)
 		used = snprintf(buffer, MAX_BYTES, "?adapt\t%s\n", scope);
 	}
 	if (check || load || adaptive || dump || dump_compact) {
-		bool compact = dump_compact || (!dump && supports_profile_wire());
+		char owner[MAX_PACKAGE_NAME + 1];
+		bool compact;
+
+		native_owner = read_native_owner(argv[2], owner);
+		/* Dumps are rule-only, including for the WebUI's line-count ABI. */
+		if (native_owner && !dump && !dump_compact) {
+			char native[sizeof(owner) + 32];
+			unsigned int uid;
+			int length;
+
+			if (!supports_capability("native_payload_v1=1")) {
+				fprintf(stderr, "Running kernel lacks native_payload_v1=1; rules not applied\n");
+				free(buffer);
+				return 1;
+			}
+			uid = resolve_native_uid(owner);
+			length = snprintf(native, sizeof(native), "?native\t%u\t%s\n", uid, owner);
+			used = append_bytes(buffer, used, native, (size_t)length);
+		}
+		rule_begin = used;
+		compact = dump_compact || (!dump && supports_capability("profile_wire=1"));
 
 		for (tier = 0; tier < sizeof(sources) / sizeof(sources[0]); tier++)
-			used = append_source(buffer, used, argv[2], tier, compact);
+			used = append_source(buffer, used, argv[2], tier, compact, native_owner);
 	}
 	if (clear)
 		buffer[used++] = '\n';
-	if (!used || (check && used == 7)) {
+	if (!used || ((check || native_owner) && used == rule_begin)) {
 		fprintf(stderr, "No rules in configuration. Use clear to disable policy.\n");
 		return 1;
 	}

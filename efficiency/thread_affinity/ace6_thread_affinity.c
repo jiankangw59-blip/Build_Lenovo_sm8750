@@ -25,6 +25,7 @@
 #include <linux/workqueue.h>
 
 #include "adaptive_policy.h"
+#include "native_payload.h"
 #include "frame_policy.h"
 
 #ifdef ACE6_OPD2413_CPUSET_TRACE
@@ -187,6 +188,54 @@ static bool process_name(struct task_struct *task, char name[PROCESS_NAME_LEN])
 	return *name && !strstr(name, "zygote");
 }
 
+static bool native_scene_active(const struct scene_context *context)
+{
+	return policy && policy->native_rules && context && !context->display_off &&
+	       !strcmp(context->foreground, policy->native_package);
+}
+
+static bool native_task_owned(struct task_struct *task)
+{
+	return policy && policy->native_rules &&
+	       from_kuid(&init_user_ns, task_uid(task)) == policy->native_uid;
+}
+
+static bool native_scene_affects_task(const struct scene_context *previous,
+				      const struct scene_context *next,
+				      struct task_struct *task)
+{
+	return native_scene_active(previous) != native_scene_active(next) &&
+	       native_task_owned(task);
+}
+
+/* On an event, only check argv of tasks previously verified by ownership.
+ * The parser requires complete NUL-terminated tokens and never scans paths
+ * for a guessed executable. No sampling timer is introduced. */
+static noinline_for_stack bool native_payload_name(struct task_struct *task, char *name)
+{
+	struct mm_struct *mm;
+	unsigned long start, end;
+	char argv[512];
+	int copied;
+
+	if (!native_scene_active(scene) || !native_task_owned(task))
+		return false;
+	mm = get_task_mm(task);
+	if (!mm)
+		return false;
+	spin_lock(&mm->arg_lock);
+	start = mm->arg_start;
+	end = mm->arg_end;
+	spin_unlock(&mm->arg_lock);
+	mmput(mm);
+	if (!start || end <= start)
+		return false;
+	copied = access_process_vm(task, start, argv,
+				   min_t(unsigned long, end - start, sizeof(argv)), FOLL_FORCE);
+	return copied > 0 && af_native_payload(policy->native_package, argv, copied,
+						      name, PROCESS_NAME_LEN);
+}
+
 #ifndef MODULE
 #include "ace6_sched_affinity.h"
 #endif
@@ -346,7 +395,7 @@ static void apply_task(struct task_struct *task, struct task_struct *parent, con
 	const struct affinity_rule *rule = NULL;
 	const struct cpumask *requested = NULL;
 	const struct cpumask *automatic = NULL;
-	char name[PROCESS_NAME_LEN], thread[TASK_COMM_LEN];
+	char name[PROCESS_NAME_LEN], native_name[PROCESS_NAME_LEN], thread[TASK_COMM_LEN];
 	const char *thread_name;
 	struct affinity_state observed, original;
 	cpumask_t effective, allowed;
@@ -359,11 +408,19 @@ static void apply_task(struct task_struct *task, struct task_struct *parent, con
 	if (!process && process_name(task, name))
 		process = name;
 	if (policy && policy->count && process && *process) {
-		struct affinity_match match;
+		struct affinity_match match = {}, native = {};
 
 		get_task_comm(thread, task);
 		thread_name = strim(thread);
-		match = select_rule(policy, process, thread_name);
+		/* A real argv0 which happens to use the reserved spelling is not
+		 * a verified synthetic key. */
+		if (!native_rule_key(process))
+			match = select_rule(policy, process, thread_name);
+		if ((!strcmp(process, "linker64") || !strcmp(process, "wineserver") ||
+		     !strcmp(process, "wine") || !strcmp(process, "wine64") ||
+		     !strcmp(process, "wine-preloader") || !strcmp(process, "wine64-preloader")) &&
+		    native_payload_name(task, native_name))
+			native = select_native_rule(policy, native_name, thread_name);
 		rule = match.rule;
 		start_game(task, process);
 		automatic = game_mask(task, rule);
@@ -375,7 +432,8 @@ static void apply_task(struct task_struct *task, struct task_struct *parent, con
 		} else if (!automatic && scene && adaptive_in_scope(policy, task, process)) {
 			automatic = adaptive_mask(task, scene_stage(scene, process), thread_name, &match);
 		}
-		requested = automatic ?: (rule ? &rule->mask : NULL);
+		requested = native.rule ? &native.rule->mask :
+			    automatic ?: (rule ? &rule->mask : NULL);
 	}
 	read_affinity(task, &observed);
 	original = observed;
@@ -785,15 +843,17 @@ static int capture_scene_refs(struct task_snapshot *buffer,
 	for (i = 0; i < scene_groups.count; i++) {
 		struct task_struct *representative = scene_groups.tasks[i];
 		struct task_struct *task;
+		bool native_change = native_scene_affects_task(previous, next, representative);
 
 		/* Reading argv can sleep. The pinned representative keeps its
 		 * signal struct and thread-group list alive across this step.
 		 */
-		if (process_name(representative, process) &&
-		    scene_affects_process(previous, next, process)) {
+		if (native_change || (process_name(representative, process) &&
+		    scene_affects_process(previous, next, process))) {
 			rcu_read_lock();
 			for_each_thread(representative, task) {
-				if (!task_eligible(task) || !scene_task_in_scope(task, process))
+				if (!task_eligible(task) ||
+				    (!native_change && !scene_task_in_scope(task, process)))
 					continue;
 				if (!snapshot_task(buffer, task)) {
 					rcu_read_unlock();
@@ -885,7 +945,8 @@ static void apply_snapshot(const struct scene_context *previous, bool scene_chan
 			if (!process_name(task, name))
 				name[0] = '\0';
 		}
-		if (!scene_change || (scene_affects_process(previous, scene, name) &&
+		if (!scene_change || native_scene_affects_task(previous, scene, task) ||
+		    (scene_affects_process(previous, scene, name) &&
 				      scene_task_in_scope(task, name)))
 			apply_task(task, NULL, name);
 		cond_resched();
@@ -957,7 +1018,7 @@ static int replace_scene(struct file *file, struct scene_context *next)
 		}
 		goto out;
 	}
-	rescan = policy && policy->adaptive_scope[0];
+	rescan = policy && (policy->adaptive_scope[0] || policy->native_rules);
 	if (rescan) {
 		ret = capture_snapshot(&scene_groups, NULL, NULL, next != NULL);
 		if (!ret)
@@ -1072,13 +1133,14 @@ static ssize_t control_write(struct file *file, const char __user *user,
 static ssize_t control_read(struct file *file, char __user *user,
 			    size_t size, loff_t *offset)
 {
-	char stats[1024];
+	char stats[1280];
 	int len;
 
 	mutex_lock(&policy_lock);
 	len = scnprintf(stats, sizeof(stats),
 		"revision=%u\nrules=%u\nvalidated=%u\nleases=%u\npending=%d\nchanged=%ld\nclamped=%ld\nfailed=%ld\ndropped=%ld\n"
-		"profile_wire=1\ncontext_windowed=1\ncontext_feedback_deadline_v1=1\n"
+		"profile_wire=1\ncontext_windowed=1\ncontext_feedback_deadline_v1=1\nnative_payload_v1=1\n"
+		"native_rules=%u\nnative_active=%u\n"
 		"wire_lines=%u\nstored_rules=%u\nprofiles=%u\nprofile_bindings=%u\n"
 		"adaptive=%s\nforeground=%s\ndisplay_off=%u\ncontext_switches=%u\nadapted=%ld\n"
 		"game_tgid=%d\ngame_top=%d,%d,%d\ngame_samples=%u\ngame_finalized=%u\n"
@@ -1088,6 +1150,7 @@ static ssize_t control_read(struct file *file, char __user *user,
 		atomic_read(&pending), atomic_long_read(&changed),
 		atomic_long_read(&clamped), atomic_long_read(&failed),
 		atomic_long_read(&dropped),
+		policy ? policy->native_rules : 0, native_scene_active(scene),
 		policy ? policy->wire_lines : 0, policy ? policy->stored_rules : 0,
 		policy ? policy->profile_count : 0, policy ? policy->binding_count : 0,
 		policy && policy->adaptive_scope[0] ? policy->adaptive_scope : "-",

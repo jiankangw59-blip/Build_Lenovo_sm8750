@@ -107,6 +107,10 @@ static void hash_del(struct hlist_node *node)
 #define revert_creds(cred) assert((cred) == policy_cred)
 #define process_name(task, name) ((void)(task), (void)(name), false)
 #define strim(name) (name)
+#define native_rule_key(process) ((void)(process), false)
+#define native_payload_name(task, name) ((void)(task), (void)(name), false)
+#define select_native_rule(policy, process, thread) \
+	((void)(policy), (void)(process), (void)(thread), (struct affinity_match){})
 #define select_rule(policy, process, thread) \
 	((void)(policy), (void)(process), (void)(thread), (struct affinity_match){ &test_rule })
 #define start_game(task, process) ((void)(task), (void)(process))

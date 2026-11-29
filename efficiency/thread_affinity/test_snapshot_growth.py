@@ -1,4 +1,5 @@
 """Test the kernel snapshot filters, growth and reference lifetime on the host."""
+import argparse
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -24,7 +25,7 @@ MOCKS = r"""
 
 struct task_struct {
 	unsigned int refs, group_id;
-	bool ineligible, out_of_scope;
+	bool ineligible, out_of_scope, native_owner;
 	const char *name;
 };
 struct task_snapshot {
@@ -59,8 +60,17 @@ static bool adaptive_in_scope(const void *rules, struct task_struct *task, const
 static bool process_name(struct task_struct *task, char *name)
 {
 	assert(!under_rcu && task->refs);
-	strcpy(name, task->name);
+	assert(strlen(task->name) < PROCESS_NAME_LEN);
+	memcpy(name, task->name, strlen(task->name) + 1);
 	return *name != '\0';
+}
+static bool native_scene_affects_task(const struct scene_context *prev,
+                                      const struct scene_context *next,
+                                      struct task_struct *task)
+{
+	bool before = prev && !prev->display_off && !strcmp(prev->foreground, "game.app");
+	bool after = next && !next->display_off && !strcmp(next->foreground, "game.app");
+	return task->native_owner && before != after;
 }
 static void rcu_read_lock(void) { assert(!under_rcu); under_rcu = true; }
 static void rcu_read_unlock(void) { assert(under_rcu); under_rcu = false; }
@@ -185,8 +195,28 @@ static void test_scene(void)
 	expect_scene(&off, NULL, (const unsigned int[]){1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}, 12);
 }
 
+static void test_native_scene(void)
+{
+	const struct scene_context idle = { .foreground = "app.home" };
+	const struct scene_context game = { .foreground = "game.app" };
+	const struct scene_context off = { .foreground = "game.app", .display_off = true };
+	const unsigned int expected[] = { 0, 1 };
+
+	reset(4, 2);
+	for (unsigned int i = 0; i < task_count; i++) {
+		tasks[i].name = "wine";
+		tasks[i].out_of_scope = true;
+		tasks[i].native_owner = i < 2;
+	}
+	expect_scene(&idle, &game, expected, 2);
+	expect_scene(&game, &idle, expected, 2);
+	expect_scene(&game, &off, expected, 2);
+	expect_scene(&game, NULL, expected, 2);
+}
+
 int main(void)
 {
+	test_native_scene();
 	test_growth();
 	test_scene();
 	kvfree(scene_groups.tasks);
@@ -202,6 +232,9 @@ def source_region(source, first, stop):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cc", default="cc")
+    args = parser.parse_args()
     source = (HERE / "ace6_thread_affinity.c").read_text(encoding="utf-8")
     adaptive = (HERE / "adaptive_policy.h").read_text(encoding="utf-8")
     package = source_region(adaptive, "static bool same_package(", "static bool adaptive_in_scope(")
@@ -210,9 +243,9 @@ def main():
     with TemporaryDirectory() as directory:
         path = Path(directory)
         test = path / "test.c"
-        binary = path / "test"
+        binary = path / "test.exe"
         test.write_text(MOCKS + package + stages + snapshots + TESTS, encoding="utf-8")
-        subprocess.run(["cc", "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror",
+        subprocess.run([args.cc, "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror",
                         str(test), "-o", str(binary)], check=True)
         subprocess.run([str(binary)], check=True)
     print("Snapshot growth, capacity fallback, reference cleanup and Scene filtering passed")

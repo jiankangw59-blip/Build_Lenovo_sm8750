@@ -25,6 +25,7 @@ CPUSET_NOTIFY = (
 SOURCES = (
     "ace6_thread_affinity.c",
     "affinity_rules.h",
+    "native_payload.h",
     "adaptive_policy.h",
     "scene_context_wire.h",
     "ace6_sched_affinity.h",

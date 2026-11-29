@@ -23,3 +23,9 @@ OPD2413 6.6.89 的 Lenovo 工作流在选择 `crystal-lz4kds-le9uo-idle` 时启�
 开机接管包把 `boot-service.sh` 安装为 KernelSU `service.sh`，在 `rules/applist.prop` 保留可编辑规则。控制进程只负责提交规则和转发 Scene 通知，绑核在内核执行。模块的操作按钮校验并重载规则。启动前检查设备接口和旧进程，失败时清除已接管策略并恢复旧模块。此入口面向线程亲和性。`uclamp`、优先级、系统服务开关和厂商频率调节继续由系统自己的配置负责。
 
 用 `ksu/package.py --controller affinityctl --rules 规则目录 --output Ace6ThreadAffinity.zip` 打包配置界面。升级时继续使用已安装的 `rules/`。在 KernelSU 管理器打开模块 WebUI，可编辑手写规则、读入已停用 AppOpt 的 `applist.conf` 或 `applist.prop`，也可读回上次备份。点击保存会由内核校验完整配置并立即重载。
+
+## 原生 Wine 负载规则（可选）
+
+新版内核公开 `native_payload_v1=1`。`rules/native-owner.prop` 只写一行 Android 包名；控制器在加载时核对包的唯一主用户 UID。手写规则以 `native:实际小写EXE名{线程名}=CPU列表` 表示。只在所属控制器处于前台、亮屏，且原生进程 UID、命令行启动器与负载均匹配时生效。规则作用于原生子进程，不修改 Java 启动器或其他容器。
+
+不存在匹配的手写规则时不新增分配；全局通配规则不能用于合成的原生选择器。切出应用、熄屏或 Scene 控制器退出时，沿用原亲和性租约恢复机制。此接口不复刻 AppOpt 的热线程动态分层，也不调整 CPU 频率或 uclamp。不要把旧 `@rank` 直接改成通配绑核。旧内核或同 UID 对应多个包时，控制器会拒绝装入这类规则。

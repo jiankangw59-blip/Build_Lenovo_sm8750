@@ -13,6 +13,7 @@ RULES = (
     "auto_rules.prop",
     "measured_game_rules.prop",
     "applist.prop",
+    "native-owner.prop",
 )
 
 

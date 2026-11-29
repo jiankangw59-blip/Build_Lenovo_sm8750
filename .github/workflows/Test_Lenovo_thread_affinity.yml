@@ -18,6 +18,11 @@ jobs:
         run: |
           python3 efficiency/thread_affinity/test_affinity_exit.py
           python3 efficiency/thread_affinity/test_device_install.py
+          python3 efficiency/thread_affinity/test_snapshot_growth.py
+          python3 efficiency/thread_affinity/test_affinityctl_native_owner.py
+          cc -std=c11 -Wall -Wextra -Werror -fsanitize=undefined \
+            efficiency/thread_affinity/test_native_payload.c -o "$RUNNER_TEMP/native-payload-test"
+          "$RUNNER_TEMP/native-payload-test"
       - name: Compile driver, scheduler helper, and cpuset notifier on OPD2413
         run: |
           set -euo pipefail
