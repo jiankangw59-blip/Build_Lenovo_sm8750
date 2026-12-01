@@ -1,0 +1,182 @@
+From: Build_Lenovo_sm8750 <local@localhost>
+Subject: [PATCH] regulator: core: drop regulator_list_mutex while waiting on contended rdev
+
+regulator_lock_dependent() currently holds the global regulator_list_mutex
+while sleeping inside regulator_lock_recursive() -> ww_mutex_lock() on a
+contended regulator_dev mutex.
+
+On Qualcomm SM8750 (OPD2413 6.6.89), this causes a whole-SoC AB-BA deadlock
+during screen-wake / camera power-up:
+  1. kgsl-workqueue (gen8_hwsched_gmu_power_off -> clk_core_unprepare_lock)
+     holds global clk prepare_lock, calls clk_unvote_vdd_level() ->
+     regulator_set_voltage(), and blocks on regulator_list_mutex.
+  2. camera.provider (cam_sensor_core_power_up -> regulator_set_voltage)
+     holds regulator_list_mutex and sleeps in regulator_lock_recursive()
+     waiting on a camera PMIC regulator (wl2868c) rdev->mutex.
+  3. kworker/events (poweroff_work_func -> cam_actuator_power_off_from_other
+     -> regulator_disable) holds wl2868c rdev->mutex inside
+     wl2868c_regulator_disable().
+  4. kworker/pm (geni_i2c_runtime_suspend) and display/touch/UFS/SMMU
+     all block permanently on clk prepare_lock, leaving the backlight on
+     with a frozen black screen and unresponsive touch/storage.
+
+Use non-blocking regulator_trylock_recursive() while holding
+regulator_list_mutex. On contention (-EBUSY), unwind any locks taken in the
+attempt, pin the contended regulator with get_device(), release
+regulator_list_mutex, wait for the contended regulator outside the global
+list lock, and retry.
+
+No exported symbol signatures or struct layouts are modified (KMI-safe).
+---
+--- a/drivers/regulator/core.c
++++ b/drivers/regulator/core.c
+@@ -171,6 +171,27 @@
+ 	return ret;
+ }
+ 
++static inline int regulator_trylock_nested(struct regulator_dev *rdev,
++					   struct ww_acquire_ctx *ww_ctx)
++{
++	int ret = 0;
++
++	mutex_lock(&regulator_nesting_mutex);
++
++	if (ww_mutex_trylock(&rdev->mutex, ww_ctx)) {
++		rdev->ref_cnt++;
++		rdev->mutex_owner = current;
++	} else if (rdev->mutex_owner == current) {
++		rdev->ref_cnt++;
++	} else {
++		ret = -EBUSY;
++	}
++
++	mutex_unlock(&regulator_nesting_mutex);
++
++	return ret;
++}
++
+ /**
+  * regulator_lock - lock a single regulator
+  * @rdev:		regulator source
+@@ -311,10 +332,9 @@
+ 	}
+ }
+ 
+-static int regulator_lock_recursive(struct regulator_dev *rdev,
+-				    struct regulator_dev **new_contended_rdev,
+-				    struct regulator_dev **old_contended_rdev,
+-				    struct ww_acquire_ctx *ww_ctx)
++static int regulator_trylock_recursive(struct regulator_dev *rdev,
++				       struct regulator_dev **contended_rdev,
++				       struct ww_acquire_ctx *ww_ctx)
+ {
+ 	struct regulator_dev *c_rdev;
+ 	int i, err;
+@@ -325,26 +345,17 @@
+ 		if (!c_rdev)
+ 			continue;
+ 
+-		if (c_rdev != *old_contended_rdev) {
+-			err = regulator_lock_nested(c_rdev, ww_ctx);
+-			if (err) {
+-				if (err == -EDEADLK) {
+-					*new_contended_rdev = c_rdev;
+-					goto err_unlock;
+-				}
+-
+-				/* shouldn't happen */
+-				WARN_ON_ONCE(err != -EALREADY);
+-			}
+-		} else {
+-			*old_contended_rdev = NULL;
++		err = regulator_trylock_nested(c_rdev, ww_ctx);
++		if (err) {
++			get_device(&c_rdev->dev);
++			*contended_rdev = c_rdev;
++			goto err_unlock;
+ 		}
+ 
+ 		if (c_rdev->supply && !regulator_supply_is_couple(c_rdev)) {
+-			err = regulator_lock_recursive(c_rdev->supply->rdev,
+-						       new_contended_rdev,
+-						       old_contended_rdev,
+-						       ww_ctx);
++			err = regulator_trylock_recursive(c_rdev->supply->rdev,
++							  contended_rdev,
++							  ww_ctx);
+ 			if (err) {
+ 				regulator_unlock(c_rdev);
+ 				goto err_unlock;
+@@ -380,41 +391,43 @@
+  * @rdev:			regulator source
+  * @ww_ctx:			w/w mutex acquire context
+  *
+- * This function as a wrapper on regulator_lock_recursive(), which locks
+- * all regulators related with rdev by coupling or supplying.
++ * This function is a wrapper on regulator_trylock_recursive(), which locks
++ * all regulators related with rdev by coupling or supplying without sleeping
++ * on per-regulator mutexes while holding regulator_list_mutex.
+  */
+ static void regulator_lock_dependent(struct regulator_dev *rdev,
+ 				     struct ww_acquire_ctx *ww_ctx)
+ {
+-	struct regulator_dev *new_contended_rdev = NULL;
+-	struct regulator_dev *old_contended_rdev = NULL;
++	struct regulator_dev *contended_rdev;
+ 	int err;
+ 
+-	mutex_lock(&regulator_list_mutex);
+-
+-	ww_acquire_init(ww_ctx, &regulator_ww_class);
+-
+-	do {
+-		if (new_contended_rdev) {
+-			ww_mutex_lock_slow(&new_contended_rdev->mutex, ww_ctx);
+-			old_contended_rdev = new_contended_rdev;
+-			old_contended_rdev->ref_cnt++;
+-			old_contended_rdev->mutex_owner = current;
+-		}
+-
+-		err = regulator_lock_recursive(rdev,
+-					       &new_contended_rdev,
+-					       &old_contended_rdev,
+-					       ww_ctx);
+-
+-		if (old_contended_rdev)
+-			regulator_unlock(old_contended_rdev);
+-
+-	} while (err == -EDEADLK);
+-
+-	ww_acquire_done(ww_ctx);
+-
+-	mutex_unlock(&regulator_list_mutex);
++	for (;;) {
++		contended_rdev = NULL;
++
++		mutex_lock(&regulator_list_mutex);
++		ww_acquire_init(ww_ctx, &regulator_ww_class);
++
++		err = regulator_trylock_recursive(rdev, &contended_rdev, ww_ctx);
++		if (!err) {
++			ww_acquire_done(ww_ctx);
++			mutex_unlock(&regulator_list_mutex);
++			return;
++		}
++
++		ww_acquire_fini(ww_ctx);
++		mutex_unlock(&regulator_list_mutex);
++
++		/*
++		 * Wait for the contended regulator outside regulator_list_mutex
++		 * so unrelated regulators (e.g. clk_qcom VDD voting under clk
++		 * prepare_lock) cannot deadlock on the global list mutex.
++		 */
++		if (contended_rdev) {
++			regulator_lock(contended_rdev);
++			regulator_unlock(contended_rdev);
++			put_device(&contended_rdev->dev);
++		}
++	}
+ }
+ 
+ /**

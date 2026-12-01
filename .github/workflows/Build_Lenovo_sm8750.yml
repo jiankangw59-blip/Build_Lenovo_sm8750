@@ -773,6 +773,16 @@ jobs:
           patch --batch --forward --fuzz=0 -p1 < "$patch_file"
           echo "Applied FUSE BPF dentry revalidation patch 3943780"
 
+      - name: Fix regulator_lock_dependent global list mutex deadlock
+        working-directory: kernel_workspace/common
+        run: |
+          set -euo pipefail
+          patch_file="$GITHUB_WORKSPACE/patch/regulator-lock-dependent-deadlock-fix.patch"
+          patch --dry-run --batch --forward --fuzz=0 -p1 < "$patch_file"
+          patch --batch --forward --fuzz=0 -p1 < "$patch_file"
+          grep -q 'regulator_trylock_recursive' drivers/regulator/core.c
+          echo "Applied regulator_lock_dependent deadlock fix"
+
       - name: 🔧 Set gki_defconfig (设置编译配置)
         run: |
           cd kernel_workspace

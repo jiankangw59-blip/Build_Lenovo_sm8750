@@ -6,3 +6,4 @@ ci/ace6-android/*.patch -text -whitespace
 ci/ace6-android/*.sh text eol=lf
 efficiency/frame_policy/ksu/** text eol=lf
 efficiency/frame_policy/ksu/defaults/*.bin -text
+patch/regulator-lock-dependent-deadlock-fix.patch -text -whitespace
