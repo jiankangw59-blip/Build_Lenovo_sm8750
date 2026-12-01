@@ -783,6 +783,16 @@ jobs:
           grep -q 'regulator_trylock_recursive' drivers/regulator/core.c
           echo "Applied regulator_lock_dependent deadlock fix"
 
+      - name: Recover leaked wl2868c i2c_control_mutex on camera PMIC error
+        working-directory: kernel_workspace/common
+        run: |
+          set -euo pipefail
+          patch_file="$GITHUB_WORKSPACE/patch/regulator-wl2868c-mutex-leak-recovery.patch"
+          patch --dry-run --batch --forward --fuzz=0 -p1 < "$patch_file"
+          patch --batch --forward --fuzz=0 -p1 < "$patch_file"
+          grep -q 'regulator_recover_wl2868c_mutex_leak' drivers/regulator/core.c
+          echo "Applied wl2868c i2c_control_mutex leak recovery"
+
       - name: 🔧 Set gki_defconfig (设置编译配置)
         run: |
           cd kernel_workspace

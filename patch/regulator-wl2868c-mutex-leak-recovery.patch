@@ -1,0 +1,105 @@
+From: Build_Lenovo_sm8750 <local@localhost>
+Subject: [PATCH] regulator: core: recover leaked wl2868c i2c_control_mutex on op error
+
+Disassembly of the stock Lenovo vendor /vendor_dlkm/lib/modules/camera.ko
+shows that both wl2868c_regulator_enable() and wl2868c_regulator_disable()
+acquire module-global i2c_control_mutex before regmap_read()/regmap_write(),
+but jump straight to return on any negative error code without calling
+mutex_unlock(&i2c_control_mutex).
+
+Once a single transient I2C error occurs (e.g. during s2idle suspend/resume
+races), i2c_control_mutex remains permanently locked for the rest of the
+boot, causing the next WL2868C enable/disable call to hang forever in
+D-state.
+
+Guard _regulator_do_enable() and _regulator_do_disable() error paths: when
+the failing op belongs to wl2868c_regulator_ops and current still owns
+camera.ko's i2c_control_mutex, release it safely. This is a zero-overhead
+no-op on the success path and a safe no-op if a future vendor camera.ko
+fixes the error path itself.
+
+No exported symbol signatures or struct layouts are modified (KMI-safe).
+---
+--- a/drivers/regulator/core.c
++++ b/drivers/regulator/core.c
+@@ -2747,6 +2747,52 @@
+ 	}
+ }
+ 
++#if defined(CONFIG_MODULES) && defined(CONFIG_KALLSYMS) && !defined(CONFIG_PREEMPT_RT)
++/*
++ * Lenovo camera.ko's wl2868c_regulator_enable() and wl2868c_regulator_disable()
++ * lock module-global i2c_control_mutex before regmap_read/write(), but return
++ * early on error without unlocking it, permanently wedging subsequent WL2868C
++ * transitions. When either op fails and current still owns i2c_control_mutex,
++ * release the leaked mutex here so the camera PMIC can recover cleanly.
++ */
++static void regulator_recover_wl2868c_mutex_leak(struct regulator_dev *rdev,
++						 unsigned long op_ptr,
++						 const char *op_name)
++{
++	struct module *mod = rdev->owner;
++	unsigned long ops_addr, op_addr, mutex_addr, owner;
++	struct mutex *i2c_lock;
++
++	if (!mod || !rdev->desc || !rdev->desc->ops)
++		return;
++
++	ops_addr = find_kallsyms_symbol_value(mod, "wl2868c_regulator_ops");
++	op_addr = find_kallsyms_symbol_value(mod, op_name);
++	if ((!ops_addr || (const void *)ops_addr != rdev->desc->ops) &&
++	    (!op_addr || op_addr != op_ptr))
++		return;
++
++	mutex_addr = find_kallsyms_symbol_value(mod, "i2c_control_mutex");
++	if (!mutex_addr)
++		return;
++
++	i2c_lock = (struct mutex *)mutex_addr;
++	owner = atomic_long_read(&i2c_lock->owner) & ~0x07UL;
++	if (owner == (unsigned long)current) {
++		rdev_warn(rdev,
++			  "releasing leaked wl2868c i2c_control_mutex after %s failure\n",
++			  op_name);
++		mutex_unlock(i2c_lock);
++	}
++}
++#else
++static inline void regulator_recover_wl2868c_mutex_leak(struct regulator_dev *rdev,
++							unsigned long op_ptr,
++							const char *op_name)
++{
++}
++#endif
++
+ static int _regulator_do_enable(struct regulator_dev *rdev)
+ {
+ 	int ret, delay;
+@@ -2782,8 +2828,12 @@
+ 		}
+ 	} else if (rdev->desc->ops->enable) {
+ 		ret = rdev->desc->ops->enable(rdev);
+-		if (ret < 0)
++		if (ret < 0) {
++			regulator_recover_wl2868c_mutex_leak(
++				rdev, (unsigned long)rdev->desc->ops->enable,
++				"wl2868c_regulator_enable");
+ 			return ret;
++		}
+ 	} else {
+ 		return -EINVAL;
+ 	}
+@@ -3002,8 +3052,12 @@
+ 
+ 	} else if (rdev->desc->ops->disable) {
+ 		ret = rdev->desc->ops->disable(rdev);
+-		if (ret != 0)
++		if (ret != 0) {
++			regulator_recover_wl2868c_mutex_leak(
++				rdev, (unsigned long)rdev->desc->ops->disable,
++				"wl2868c_regulator_disable");
+ 			return ret;
++		}
+ 	}
+ 
+ 	if (rdev->desc->off_on_delay)
