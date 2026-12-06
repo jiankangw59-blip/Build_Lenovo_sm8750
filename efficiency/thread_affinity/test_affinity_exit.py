@@ -65,11 +65,11 @@ static const struct cred identity;
 static const struct cred *policy_cred = &identity;
 static struct affinity_policy active_policy = { 1, "*" };
 static struct affinity_policy *policy;
-static struct affinity_rule test_rule = { true, {3} };
+static struct affinity_rule test_rule = { true, {3}, "" };
 static struct scene_context *scene;
 static const cpumask_t tiny_cpus = {1}, little_cpus = {3};
 static struct task_struct *game_leader, *game_rank[3];
-static bool game_finalized, game_is_native, enabled;
+static bool game_finalized, enabled;
 static unsigned int game_passes, game_deadline, jiffies, affinity_wq, game_work;
 
 #define node_to_lease(link) container_of(link, struct thread_lease, node)
