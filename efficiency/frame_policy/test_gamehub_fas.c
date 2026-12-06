@@ -30,6 +30,20 @@ int main(void)
 	assert(!fp_gamehub_account(&launcher, &frame, &game));
 	assert(!fp_gamehub_account(NULL, &frame, NULL));
 	assert(!fp_gamehub_account(&game, &frame, NULL));
+
+	/* Generic GameHub Wine/Proton .exe workload tests (e.g. GTA5.exe) */
+#define WORKLOAD(s) fp_gamehub_workload(s, sizeof(s) - 1)
+#define WINE "/data/data/com.antutu.ABenchMark/files/usr/opt/wine_proton11.0-arm64x/arm64-v8a/lib/wine/aarch64-unix/wine\0"
+	assert(WORKLOAD(LINK EXE "\0"));
+	assert(WORKLOAD(WINE "GTA5.exe\0-scOfflineOnly\0"));
+	assert(WORKLOAD(WINE "C:\\Games\\Cyberpunk2077.exe\0"));
+	assert(WORKLOAD(LINK "/storage/emulated/0/Games/EldenRing.exe\0"));
+	assert(!WORKLOAD(WINE "services.exe\0"));
+	assert(!WORKLOAD(WINE "explorer.exe\0/desktop=shell\0"));
+	assert(!WORKLOAD(WINE "winedevice.exe\0"));
+	assert(!WORKLOAD(WINE "gtavlauncher.exe\0"));
+	assert(!WORKLOAD("/data/local/tmp/wine\0GTA5.exe\0"));
+	assert(!WORKLOAD("/data/data/com.other.app/wine\0GTA5.exe\0"));
 	puts("GameHub loader selection and dual-mm accounting predicates passed");
 	return 0;
 }

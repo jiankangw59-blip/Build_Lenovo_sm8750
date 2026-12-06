@@ -839,13 +839,26 @@ static bool gamehub_uid(struct task_struct *task, u32 uid)
 	return uid && uid_eq(task_uid(task), make_kuid(&init_user_ns, uid));
 }
 
+static unsigned long gamehub_task_rss(struct task_struct *task)
+{
+	struct mm_struct *mm = get_task_mm(task);
+	unsigned long rss = 0;
+
+	if (mm) {
+		rss = get_mm_rss(mm);
+		mmput(mm);
+	}
+	return rss;
+}
+
 static const char *find_gamehub_pair(u32 uid, struct fp_gamehub_pair *pair)
 {
 	struct task_struct **children, *renderer, *thread, *child, *parent, *workload = NULL;
 	const char *state = "workload_not_found";
 	char argv[384];
 	unsigned int count = 0, i;
-	bool full = false, ambiguous = false, related;
+	unsigned long best_rss = 0;
+	bool full = false, related;
 	enum { MAX_GAMEHUB_CHILDREN = 128 };
 	int length;
 
@@ -863,8 +876,8 @@ static const char *find_gamehub_pair(u32 uid, struct fp_gamehub_pair *pair)
 		state = "allocation_failed";
 		goto release_renderer;
 	}
-	/* A process launched by a renderer worker has its raw real_parent set
-	 * to that worker, while Android's PPid reports the renderer's TGID.
+	/* Collect direct renderer children plus reparented same-UID Wine payloads
+	 * (which reparent to init/PPID=1 after launcher exit).
 	 */
 	read_lock(&tasklist_lock);
 	rcu_read_lock();
@@ -883,28 +896,46 @@ static const char *find_gamehub_pair(u32 uid, struct fp_gamehub_pair *pair)
 		if (full)
 			break;
 	}
+	if (!full) {
+		for_each_process(child) {
+			if (child == renderer || !gamehub_uid(child, uid) ||
+			    (READ_ONCE(child->flags) & (PF_KTHREAD | PF_EXITING)))
+				continue;
+			parent = rcu_dereference(child->real_parent);
+			if (!parent || same_thread_group(parent, renderer) ||
+			    !is_global_init(parent))
+				continue;
+			if (count == MAX_GAMEHUB_CHILDREN) {
+				full = true;
+				break;
+			}
+			get_task_struct(child);
+			children[count++] = child;
+		}
+	}
 	rcu_read_unlock();
 	read_unlock(&tasklist_lock);
 	if (full)
 		state = "candidate_limit";
 	if (!full)
 		for (i = 0; i < count; i++) {
+			unsigned long rss;
+
 			child = children[i];
 			length = get_cmdline(child, argv, sizeof(argv));
-			if (length <= 0 || !fp_gamehub_watchdogs2(argv, length))
+			if (length <= 0 || !fp_gamehub_workload(argv, length))
 				continue;
-			if (workload) {
-				ambiguous = true;
-				break;
+			rss = gamehub_task_rss(child);
+			if (!workload || rss > best_rss) {
+				workload = child;
+				best_rss = rss;
 			}
-			workload = child;
 		}
-	if (ambiguous) {
-		state = "workload_ambiguous";
-	} else if (workload) {
+	if (workload) {
 		rcu_read_lock();
 		parent = rcu_dereference(workload->real_parent);
-		related = parent && same_thread_group(parent, renderer);
+		related = parent && (same_thread_group(parent, renderer) ||
+				     is_global_init(parent));
 		rcu_read_unlock();
 		state = "lineage_stale";
 		if (related && gamehub_uid(workload, uid) && gamehub_uid(renderer, uid) &&

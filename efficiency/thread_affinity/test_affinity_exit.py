@@ -52,7 +52,7 @@ struct affinity_context {
 };
 struct cred { int unused; };
 struct scene_context { bool display_off; };
-struct affinity_rule { bool manual; cpumask_t mask; };
+struct affinity_rule { bool manual; cpumask_t mask; char thread[64]; };
 struct affinity_match { const struct affinity_rule *rule; };
 struct affinity_policy { unsigned int count; char adaptive_scope[PROCESS_NAME_LEN]; };
 
@@ -69,7 +69,7 @@ static struct affinity_rule test_rule = { true, {3} };
 static struct scene_context *scene;
 static const cpumask_t tiny_cpus = {1}, little_cpus = {3};
 static struct task_struct *game_leader, *game_rank[3];
-static bool game_finalized, enabled;
+static bool game_finalized, game_is_native, enabled;
 static unsigned int game_passes, game_deadline, jiffies, affinity_wq, game_work;
 
 #define node_to_lease(link) container_of(link, struct thread_lease, node)
@@ -115,7 +115,7 @@ static void hash_del(struct hlist_node *node)
 	((void)(policy), (void)(process), (void)(thread), (struct affinity_match){})
 #define select_rule(policy, process, thread) \
 	((void)(policy), (void)(process), (void)(thread), (struct affinity_match){ &test_rule })
-#define start_game(task, process) ((void)(task), (void)(process))
+#define start_game(task, process, native_name) ((void)(task), (void)(process), (void)(native_name))
 #define stop_game() assert(false)
 #define queue_delayed_work(queue, work, delay) ((void)(queue), (void)(work), (void)(delay))
 #define msecs_to_jiffies(value) (value)

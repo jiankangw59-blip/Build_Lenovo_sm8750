@@ -84,7 +84,7 @@ static struct task_struct *game_rank[3];
 static unsigned int game_count, game_gate_hits, game_entry_samples, game_passes;
 static unsigned long game_deadline;
 static u64 game_time;
-static bool game_sampling, game_finalized;
+static bool game_sampling, game_finalized, game_is_native;
 static void sample_game(struct work_struct *work);
 static DECLARE_DELAYED_WORK(game_work, sample_game);
 
@@ -396,14 +396,62 @@ static void stop_game(void)
 	game_passes = 0;
 	game_sampling = false;
 	game_finalized = false;
+	game_is_native = false;
 }
 
-static void start_game(struct task_struct *task, const char *process)
+static bool native_game_payload(const char *native_name)
+{
+	static const char *const helpers[] = {
+		"native:services.exe", "native:winedevice.exe", "native:plugplay.exe",
+		"native:svchost.exe", "native:winmonitor.exe", "native:explorer.exe",
+		"native:rpcss.exe", "native:tabtip.exe", "native:conhost.exe",
+		"native:start.exe", "native:cmd.exe", "native:msiexec.exe",
+		"native:gtavlauncher.exe", "native:playgtav.exe", "native:launcher.exe",
+		"native:ghcertfix.exe", "native:wineboot.exe", "native:rundll32.exe",
+		"native:crashhandler.exe", "native:socialclubhelper.exe",
+	};
+	size_t len, i;
+
+	if (!native_name || strncmp(native_name, NATIVE_RULE_PREFIX,
+				    sizeof(NATIVE_RULE_PREFIX) - 1))
+		return false;
+	len = strlen(native_name);
+	if (len <= sizeof(NATIVE_RULE_PREFIX) - 1 + 4 ||
+	    strcmp(native_name + len - 4, ".exe"))
+		return false;
+	for (i = 0; i < ARRAY_SIZE(helpers); i++) {
+		if (!strcmp(native_name, helpers[i]))
+			return false;
+	}
+	return true;
+}
+
+static void start_game(struct task_struct *task, const char *process,
+		       const char *native_name)
 {
 	struct affinity_match match;
+	bool is_native = native_name && *native_name &&
+			 native_scene_active(scene) &&
+			 native_game_payload(native_name);
 
-	if (game_leader || !scene || !scene->game || cpumask_empty(&game_top_cpus) ||
-	    task != task->group_leader || strcmp(scene->foreground, process) ||
+	if (!scene || !scene->game || cpumask_empty(&game_top_cpus) ||
+	    task != task->group_leader)
+		return;
+	if (is_native) {
+		if (game_leader) {
+			if (game_is_native)
+				return;
+			/* Promote verified Wine/GameHub payload over launcher/host UI */
+			stop_game();
+		}
+		get_task_struct(task);
+		game_leader = task;
+		game_is_native = true;
+		game_deadline = jiffies + GAME_GATE_TIMEOUT;
+		queue_delayed_work(affinity_wq, &game_work, 0);
+		return;
+	}
+	if (game_leader || strcmp(scene->foreground, process) ||
 	    !adaptive_in_scope(policy, task, process))
 		return;
 	match = select_rule(policy, process, "");
@@ -411,6 +459,7 @@ static void start_game(struct task_struct *task, const char *process)
 		return;
 	get_task_struct(task);
 	game_leader = task;
+	game_is_native = false;
 	game_deadline = jiffies + GAME_GATE_TIMEOUT;
 	queue_delayed_work(affinity_wq, &game_work, 0);
 }
@@ -454,13 +503,14 @@ static void apply_task(struct task_struct *task, struct task_struct *parent, con
 		 * a verified synthetic key. */
 		if (!native_rule_key(process))
 			match = select_rule(policy, process, thread_name);
+		native_name[0] = '\0';
 		if ((!strcmp(process, "linker64") || !strcmp(process, "wineserver") ||
 		     !strcmp(process, "wine") || !strcmp(process, "wine64") ||
 		     !strcmp(process, "wine-preloader") || !strcmp(process, "wine64-preloader")) &&
 		    native_payload_name(task, native_name))
 			native = select_native_rule(policy, native_name, thread_name);
 		rule = match.rule;
-		start_game(task, process);
+		start_game(task, process, native_name);
 		automatic = game_mask(task, rule);
 		if (!strcmp(process, "scene-daemon") && (!rule || !rule->manual)) {
 			/* This daemon is managed separately from general app templates. */
@@ -470,8 +520,11 @@ static void apply_task(struct task_struct *task, struct task_struct *parent, con
 		} else if (!automatic && scene && adaptive_in_scope(policy, task, process)) {
 			automatic = adaptive_mask(task, scene_stage(scene, process), thread_name, &match);
 		}
-		requested = native.rule ? &native.rule->mask :
-			    automatic ?: (rule ? &rule->mask : NULL);
+		if (native.rule && native.rule->thread[0] && strcmp(native.rule->thread, "*"))
+			requested = &native.rule->mask;
+		else
+			requested = automatic ?: (native.rule ? &native.rule->mask :
+				    (rule ? &rule->mask : NULL));
 	}
 	read_affinity(task, &observed);
 	original = observed;
@@ -642,9 +695,9 @@ static void sample_game(struct work_struct *work)
 		memcpy(game_rank, next_rank, sizeof(game_rank));
 		for (j = 0; j < ARRAY_SIZE(game_rank); j++) {
 			if (previous[j] && previous[j] != game_rank[j])
-				apply_task(previous[j], NULL, scene->foreground);
+				apply_task(previous[j], NULL, game_is_native ? NULL : scene->foreground);
 			if (game_rank[j] && previous[j] != game_rank[j])
-				apply_task(game_rank[j], NULL, scene->foreground);
+				apply_task(game_rank[j], NULL, game_is_native ? NULL : scene->foreground);
 		}
 	}
 	release_game_samples(game_samples, game_count);
