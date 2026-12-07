@@ -130,6 +130,25 @@ static inline const struct fp_scene_profile *fp_scene_select(
 	return profile->flags & FP_SCENE_ENABLED ? profile : NULL;
 }
 
+static inline bool fp_scene_package_ignored(const struct fp_scene_table *table,
+					    const char *package)
+{
+	u32 i;
+
+	if (!table || !package || !package[0])
+		return false;
+	for (i = 0; i < table->count; i++) {
+		if (!strcmp(package, table->rules[i].package)) {
+			u32 idx = table->rules[i].profiles[FP_SCENE_ACTIVE];
+
+			if (idx >= table->profile_count)
+				return false;
+			return !(table->profiles[idx].flags & FP_SCENE_ENABLED);
+		}
+	}
+	return false;
+}
+
 static inline bool fp_scene_uses_feedback(const struct fp_scene_profile *profile,
 					 u32 cpu_count)
 {

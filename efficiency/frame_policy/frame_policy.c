@@ -765,10 +765,44 @@ static void stop_game(void)
 	}
 }
 
+static bool fp_is_helper_subproc(const char *suffix)
+{
+	static const char *const helpers[] = {
+		"push", "service", "remote", "download", "crash", "report",
+		"sandbox", "web", "webview", "launcher", "daemon", "sync",
+		"provider", "widget", "ipc", "helper", "guard", "monitor",
+		"worker", "background", "analytics", "telemetry", "metrics",
+		"xg_vip_service", "estPlugin",
+	};
+	unsigned int i;
+
+	if (!suffix || !*suffix)
+		return true;
+	for (i = 0; i < ARRAY_SIZE(helpers); i++) {
+		if (strstr(suffix, helpers[i]))
+			return true;
+	}
+	return false;
+}
+
+static int fp_task_nr_threads(struct task_struct *task)
+{
+	int nr = 0;
+
+	rcu_read_lock();
+	if (READ_ONCE(task->signal))
+		nr = get_nr_threads(task);
+	rcu_read_unlock();
+	return nr;
+}
+
 static struct task_struct *find_game(const char *package)
 {
-	struct task_struct **leaders, *task, *result = NULL;
+	struct task_struct **leaders, *task, *exact = NULL, *subproc = NULL, *result = NULL;
 	unsigned int capacity = READ_ONCE(nr_threads) + 32, count = 0, i;
+	size_t pkg_len = strlen(package);
+	bool allow_subproc = !strchr(package, ':');
+	int exact_threads = -1, subproc_threads = -1;
 	char name[FP_PACKAGE];
 	bool full = false;
 
@@ -791,13 +825,34 @@ static struct task_struct *find_game(const char *package)
 		for (i = 0; i < count; i++) {
 			int length = get_cmdline(leaders[i], name, sizeof(name));
 
-			if (length > strlen(package) && length < sizeof(name) &&
-			    !memcmp(name, package, strlen(package) + 1)) {
-				get_task_struct(leaders[i]);
-				result = leaders[i];
-				break;
+			if (length <= (int)pkg_len || length >= (int)sizeof(name))
+				continue;
+			if (!memcmp(name, package, pkg_len + 1)) {
+				int nr = fp_task_nr_threads(leaders[i]);
+
+				if (!exact || nr > exact_threads) {
+					exact = leaders[i];
+					exact_threads = nr;
+				}
+				if (!allow_subproc)
+					break;
+			} else if (allow_subproc && !memcmp(name, package, pkg_len) &&
+				   name[pkg_len] == ':' &&
+				   !fp_is_helper_subproc(name + pkg_len + 1)) {
+				int nr = fp_task_nr_threads(leaders[i]);
+
+				if (!subproc || nr > subproc_threads) {
+					subproc = leaders[i];
+					subproc_threads = nr;
+				}
 			}
 		}
+		if (subproc && (!exact || subproc_threads > exact_threads))
+			result = subproc;
+		else
+			result = exact;
+		if (result)
+			get_task_struct(result);
 	}
 	for (i = 0; i < count; i++)
 		put_task_struct(leaders[i]);
@@ -813,16 +868,21 @@ struct fp_gamehub_pair {
 	struct task_struct *renderer, *workload;
 };
 
-static bool gamehub_listed(void)
+static bool game_package_listed(const char *package)
 {
 	unsigned int i;
 
-	if (!game_rules)
+	if (!game_rules || !package || !package[0])
 		return false;
 	for (i = 0; i < game_rules->count; i++)
-		if (!strcmp(game_rules->rules[i].package, FP_GAMEHUB))
+		if (!strcmp(game_rules->rules[i].package, package))
 			return true;
 	return false;
+}
+
+static bool gamehub_listed(void)
+{
+	return game_package_listed(FP_GAMEHUB);
 }
 
 static void gamehub_pair_put(struct fp_gamehub_pair *pair)
@@ -1485,6 +1545,11 @@ static void apply_control(struct work_struct *work)
 		/* Ignore auxiliary events when the launcher has no game child. */
 		if (!next.game && !target && scene_active && applied_generation == epoch)
 			goto out;
+	} else if (next.valid && next.game && !next.off &&
+		   !game_package_listed(next.package) &&
+		   fp_scene_package_ignored(scene_table, next.package)) {
+		/* Explicit Scene ignore rule opts a game out of FAS (same as GameHub). */
+		next.game = false;
 	}
 	/*
 	 * This is the sole transition point. All old requests are removed before

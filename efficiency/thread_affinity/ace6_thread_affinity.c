@@ -80,6 +80,7 @@ struct game_sample {
 /* Two bounded snapshots retain task identity even when a TID is reused. */
 static struct game_sample *game_samples, *game_next;
 static struct task_struct *game_leader;
+static char game_process[PROCESS_NAME_LEN];
 static struct task_struct *game_rank[3];
 static unsigned int game_count, game_gate_hits, game_entry_samples, game_passes;
 static unsigned long game_deadline;
@@ -388,6 +389,7 @@ static void stop_game(void)
 	if (game_leader)
 		put_task_struct(game_leader);
 	game_leader = NULL;
+	game_process[0] = '\0';
 	memset(game_rank, 0, sizeof(game_rank));
 	game_count = 0;
 	game_time = 0;
@@ -426,22 +428,44 @@ static bool native_game_payload(const char *native_name)
 	return true;
 }
 
+static int task_group_nr_threads(struct task_struct *leader)
+{
+	int nr = 0;
+
+	rcu_read_lock();
+	if (READ_ONCE(leader->signal))
+		nr = get_nr_threads(leader);
+	rcu_read_unlock();
+	return nr;
+}
+
+static void queue_event(struct task_struct *task, struct task_struct *parent,
+			bool exit, bool invalidate);
+
 static void start_game(struct task_struct *task, const char *process,
 		       const char *native_name)
 {
+	struct task_struct *leader, *t;
 	struct affinity_match match;
 	bool is_native = native_name && *native_name &&
 			 native_scene_active(scene) &&
 			 native_game_payload(native_name);
+	bool subproc, adopted = false;
+	unsigned int i;
 
-	if (!scene || !scene->game || cpumask_empty(&game_top_cpus) ||
-	    task != task->group_leader)
+	if (!scene || !scene->game || cpumask_empty(&game_top_cpus))
 		return;
 	if (is_native) {
+		if (task != task->group_leader)
+			return;
 		if (game_leader) {
 			if (game_is_native)
 				return;
 			/* Promote verified Wine/GameHub payload over launcher/host UI */
+			for (i = 0; i < ARRAY_SIZE(game_rank); i++) {
+				if (game_rank[i])
+					queue_event(game_rank[i], NULL, false, false);
+			}
 			stop_game();
 		}
 		get_task_struct(task);
@@ -451,17 +475,46 @@ static void start_game(struct task_struct *task, const char *process,
 		queue_delayed_work(affinity_wq, &game_work, 0);
 		return;
 	}
-	if (game_leader || strcmp(scene->foreground, process) ||
+	if (!game_process_matches(scene->foreground, process) ||
 	    !adaptive_in_scope(policy, task, process))
 		return;
+	leader = task->group_leader;
+	if (!leader || !task_eligible(leader))
+		return;
+	subproc = strchr(process, ':') != NULL;
+	if (game_leader) {
+		/* Allow a dedicated game subprocess (e.g. :game) to supersede an
+		 * idle launcher process once it owns more threads.
+		 */
+		if (game_is_native || game_leader == leader || !subproc ||
+		    task_group_nr_threads(leader) <= task_group_nr_threads(game_leader))
+			return;
+	}
 	match = select_rule(policy, process, "");
 	if (match.rule && match.rule->manual && !strcmp(match.selector->name, process))
 		return;
-	get_task_struct(task);
-	game_leader = task;
+	if (game_leader) {
+		adopted = true;
+		for (i = 0; i < ARRAY_SIZE(game_rank); i++) {
+			if (game_rank[i])
+				queue_event(game_rank[i], NULL, false, false);
+		}
+		stop_game();
+	}
+	get_task_struct(leader);
+	game_leader = leader;
 	game_is_native = false;
+	strscpy(game_process, process, sizeof(game_process));
 	game_deadline = jiffies + GAME_GATE_TIMEOUT;
 	queue_delayed_work(affinity_wq, &game_work, 0);
+	if (adopted || (subproc && task_group_nr_threads(leader) > 1)) {
+		rcu_read_lock();
+		for_each_thread(leader, t) {
+			if (t != task && task_eligible(t))
+				queue_event(t, NULL, false, false);
+		}
+		rcu_read_unlock();
+	}
 }
 
 static const struct cpumask *game_mask(struct task_struct *task,
@@ -614,7 +667,7 @@ static bool game_thread_can_rank(struct task_struct *task)
 	cpumask_t allowed;
 
 	get_task_comm(name, task);
-	rule = select_rule(policy, scene->foreground, strim(name)).rule;
+	rule = select_rule(policy, game_process[0] ? game_process : scene->foreground, strim(name)).rule;
 	if (rule && rule->source >= 3)
 		return false;
 	cpuset_cpus_allowed(task, &allowed);
@@ -694,10 +747,13 @@ static void sample_game(struct work_struct *work)
 		memcpy(previous, game_rank, sizeof(previous));
 		memcpy(game_rank, next_rank, sizeof(game_rank));
 		for (j = 0; j < ARRAY_SIZE(game_rank); j++) {
+			const char *proc = game_is_native ? NULL :
+				(game_process[0] ? game_process : scene->foreground);
+
 			if (previous[j] && previous[j] != game_rank[j])
-				apply_task(previous[j], NULL, game_is_native ? NULL : scene->foreground);
+				apply_task(previous[j], NULL, proc);
 			if (game_rank[j] && previous[j] != game_rank[j])
-				apply_task(game_rank[j], NULL, game_is_native ? NULL : scene->foreground);
+				apply_task(game_rank[j], NULL, proc);
 		}
 	}
 	release_game_samples(game_samples, game_count);
@@ -929,8 +985,8 @@ static bool scene_affects_process(const struct scene_context *previous,
 	if (!strcmp(process, "scene-daemon"))
 		return !strcmp(policy->adaptive_scope, "*") &&
 			(!previous || !next || previous->display_off != next->display_off);
-	was_game = previous && previous->game && !strcmp(previous->foreground, process);
-	is_game = next && next->game && !strcmp(next->foreground, process);
+	was_game = previous && previous->game && game_process_matches(previous->foreground, process);
+	is_game = next && next->game && game_process_matches(next->foreground, process);
 	return effective_stage(previous, process) != effective_stage(next, process) ||
 	       was_game != is_game;
 }

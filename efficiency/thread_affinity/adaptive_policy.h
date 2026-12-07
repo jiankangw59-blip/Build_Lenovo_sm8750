@@ -54,6 +54,42 @@ static bool same_package(const char *process, const char *package, size_t len)
 		(!process[len] || process[len] == ':');
 }
 
+static bool is_helper_subproc_suffix(const char *suffix)
+{
+	static const char *const helpers[] = {
+		"push", "service", "remote", "download", "crash", "report",
+		"sandbox", "web", "webview", "launcher", "daemon", "sync",
+		"provider", "widget", "ipc", "helper", "guard", "monitor",
+		"worker", "background", "analytics", "telemetry", "metrics",
+		"xg_vip_service", "estPlugin", NULL,
+	};
+	unsigned int i;
+
+	if (!suffix || !*suffix)
+		return true;
+	for (i = 0; helpers[i]; i++) {
+		if (strstr(suffix, helpers[i]))
+			return true;
+	}
+	return false;
+}
+
+static bool game_process_matches(const char *foreground, const char *process)
+{
+	size_t len;
+
+	if (!foreground || !*foreground || !process || !*process)
+		return false;
+	len = strlen(foreground);
+	if (strncmp(process, foreground, len))
+		return false;
+	if (process[len] == '\0')
+		return true;
+	if (process[len] == ':')
+		return !is_helper_subproc_suffix(process + len + 1);
+	return false;
+}
+
 static bool adaptive_in_scope(const struct affinity_policy *policy,
 			      struct task_struct *task, const char *process)
 {

@@ -67,6 +67,15 @@ int main(int argc, char **argv)
 	strcpy(table->rules[0].package, "com.test.camera");
 	table->rules[0].profiles[0] = 1;
 	assert(fp_scene_select(table, "com.test.camera", false, false, false) == &table->profiles[1]);
+	assert(!fp_scene_package_ignored(table, "com.test.camera"));
+	assert(!fp_scene_package_ignored(table, "com.test"));
+	table->count = 2;
+	strcpy(table->rules[1].package, "com.test.ignored");
+	table->rules[1].profiles[0] = 2;
+	table->rules[1].profiles[1] = 2;
+	table->rules[1].profiles[2] = 2;
+	assert(fp_scene_package_ignored(table, "com.test.ignored"));
+	assert(!fp_scene_select(table, "com.test.ignored", false, false, false));
 	assert(fp_scene_table_valid(table));
 	table->rules[0].profiles[0] = 3;
 	assert(!fp_scene_table_valid(table));
