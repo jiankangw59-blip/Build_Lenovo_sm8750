@@ -97,6 +97,12 @@ on:
         default: true
         type: boolean
 
+      enable_zygote_fork_bridge:
+        description: "Attach built-in Zygote fork bridge (zero-ptrace parent Zygote)"
+        required: false
+        default: false
+        type: boolean
+
       
        
 jobs:
@@ -949,6 +955,18 @@ jobs:
           done
           python3 efficiency/frame_policy/install_builtin.py --kernel kernel_workspace/common --device opd2413
 
+      - name: Attach built-in Zygote fork bridge
+        if: ${{ inputs.enable_zygote_fork_bridge }}
+        run: |
+          set -euo pipefail
+          cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=undefined \
+            efficiency/zygote_fork_bridge/test_zfb_ring.c -o "$RUNNER_TEMP/test_zfb_ring"
+          "$RUNNER_TEMP/test_zfb_ring"
+          python3 efficiency/zygote_fork_bridge/test_install_builtin.py
+          python3 efficiency/zygote_fork_bridge/install_builtin.py \
+            --kernel kernel_workspace/common \
+            --report kernel_workspace/preflash/efficiency/zfb-source.json
+
       - name: 📥 Start build timer (构建计时开始)
         run: 
           echo "BUILD_START=$(date +%s)" >> $GITHUB_ENV
@@ -1096,6 +1114,13 @@ jobs:
             grep -E '[[:space:]]__initcall__.*_frame_policy_init6$' out/System.map \
               | tee ../preflash/efficiency/frame-policy-initcall.txt
             test "$(wc -l < ../preflash/efficiency/frame-policy-initcall.txt)" -eq 1
+          fi
+
+          if [ '${{ inputs.enable_zygote_fork_bridge }}' = 'true' ]; then
+            mkdir -p ../preflash/efficiency
+            grep -E '[[:space:]]zfb_try_prctl$' out/System.map \
+              | tee ../preflash/efficiency/zfb-symbols.txt
+            test "$(wc -l < ../preflash/efficiency/zfb-symbols.txt)" -eq 1
           fi
 
           if [ "$EFFICIENCY_PROFILE" != off ]; then
