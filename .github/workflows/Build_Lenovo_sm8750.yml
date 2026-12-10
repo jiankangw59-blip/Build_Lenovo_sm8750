@@ -963,9 +963,7 @@ jobs:
             efficiency/zygote_fork_bridge/test_zfb_ring.c -o "$RUNNER_TEMP/test_zfb_ring"
           "$RUNNER_TEMP/test_zfb_ring"
           python3 efficiency/zygote_fork_bridge/test_install_builtin.py
-          python3 efficiency/zygote_fork_bridge/install_builtin.py \
-            --kernel kernel_workspace/common \
-            --report kernel_workspace/preflash/efficiency/zfb-source.json
+          python3 efficiency/zygote_fork_bridge/install_builtin.py --kernel kernel_workspace/common
 
       - name: 📥 Start build timer (构建计时开始)
         run: 
